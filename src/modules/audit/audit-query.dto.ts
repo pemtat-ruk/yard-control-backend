@@ -37,11 +37,12 @@ export class AuditQueryDto {
   to?: string;
 
   @ApiPropertyOptional({
-    description: 'โหลดต่อ: เฉพาะรายการที่ id น้อยกว่านี้',
+    example: 1,
+    description: 'หน้าที่ (เริ่มที่ 1) — หน้าละ 50 รายการ ใหม่สุดก่อน',
   })
   @IsOptional()
   @Type(() => Number)
   @IsInt()
   @Min(1)
-  before?: number;
+  page?: number;
 }

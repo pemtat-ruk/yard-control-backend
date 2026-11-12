@@ -1,6 +1,6 @@
 import type { Prisma } from '@prisma/client';
 import { fromDbDate } from '../../common/service-date.js';
-import { customerName } from '../auth/domain/customer.js';
+import { customerName, userTypeOf } from '../auth/domain/customer.js';
 import { storedVat, type VatBreakdown } from '../payment/domain/vat.js';
 import { fromDueColumns } from '../payment/domain/due.js';
 import type { PaymentPlan } from '../payment/domain/schedule.js';
@@ -29,9 +29,16 @@ export type BookingView = {
   status: BookingStatus;
   cancelReason: string | null;
   customerName: string;
+  // ตั๋ว/ใบเสร็จแสดงประเภทลูกค้าและเบอร์เสื้อแรงงาน ("แรงงานเสื้อเขียว · เขียว 018") ตามแบบของจริง
+  customerType: 'GREEN_SHIRT' | 'BUYER';
+  // CRMCustomer.LaborColor (รหัส ColorsStatus: G R B Y S) และ CoatNo — ผู้ซื้อหรือยังไม่มีข้อมูล = null
+  shirtColor: string | null;
+  shirtNo: number | null;
   startDate: string;
   endDate: string;
   roundLabel: string;
+  // ลำดับรอบแรกในวัน (0 = รอบแรก) — ตั๋ว/ใบเสร็จแสดง "รอบที่ 1" ตามแบบของจริง
+  startRound: number;
   roundCount: number;
   slots: string[];
   totalAmount: number;
@@ -59,7 +66,15 @@ export type BookingView = {
 
 // ใบจอง + รายละเอียด + งวดชำระ + ธุรกรรม QR — ทุกส่วนที่แสดงการจองโหลดด้วย include นี้
 export const BOOKING_INCLUDE = {
-  customer: { select: { firstName: true, lastName: true } },
+  customer: {
+    select: {
+      firstName: true,
+      lastName: true,
+      cusType: true,
+      laborColor: true,
+      coatNo: true,
+    },
+  },
   details: {
     select: {
       bookingDetailId: true,
@@ -140,9 +155,13 @@ export function toBookingView(
     status: bookingStatusOf(booking, endDate, today),
     cancelReason: cancelReasonOf(booking),
     customerName: customerName(booking.customer),
+    customerType: userTypeOf(booking.customer.cusType),
+    shirtColor: booking.customer.laborColor,
+    shirtNo: booking.customer.coatNo,
     startDate,
     endDate,
     roundLabel: roundLabel(shape.startRound, scheduleFor(startDate)),
+    startRound: shape.startRound,
     roundCount: shape.roundCount,
     slots: sortedDbLabels(booking.details.map((detail) => detail.slot)),
     totalAmount: Number(booking.totalAmount),

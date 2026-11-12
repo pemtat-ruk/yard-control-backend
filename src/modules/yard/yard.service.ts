@@ -545,16 +545,26 @@ export class YardService {
       },
     });
     if (used === 0) throw notFound('This booking does not use this slot');
-    const inspection = await this.prisma.slotInspection.create({
-      data: {
-        parkingSlotId: dto.slotId,
-        bookingNo: dto.bookingId,
-        usageDate: toDbDate(dto.serviceDate),
-        result: dto.result,
-        inspectedBy: user.id,
-      },
+    const key = {
+      parkingSlotId: dto.slotId,
+      bookingNo: dto.bookingId,
+      usageDate: toDbDate(dto.serviceDate),
+      result: dto.result,
+    };
+    // ผลเดียวกันของช่อง/การจอง/วันเดียวกันมีแถวเดียว: ล็อกแถวช่องก่อน คำขอพร้อมกันรอคิวแล้วได้แถวเดิม
+    // (เดิมได้ 2 แถว — "เลิกทำ" ลบได้แถวเดียว ช่องจึงยังเป็นรถออก)
+    return this.prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT ParkingSlotID FROM ParkingSlot WITH (UPDLOCK, ROWLOCK) WHERE ParkingSlotID = ${dto.slotId}`;
+      const existing = await tx.slotInspection.findFirst({
+        where: key,
+        select: { id: true },
+      });
+      if (existing) return { id: existing.id };
+      const inspection = await tx.slotInspection.create({
+        data: { ...key, inspectedBy: user.id },
+      });
+      return { id: inspection.id };
     });
-    return { id: inspection.id };
   }
 
   // เลิกทำ "รถออกแล้ว" ที่เพิ่งกด: ลบผลตรวจ ช่องกลับเป็นหมดเวลาตามเดิม

@@ -338,7 +338,7 @@ export class BookingService {
         },
         now,
       );
-    const slots = await this.assertSlotsBookable(dto.slotIds, onBehalf);
+    const slots = await this.assertSlotsBookable(this.prisma, dto.slotIds, onBehalf);
     // ยอดคำนวณที่ server เสมอ ค่าจาก client ใช้แค่ตรวจว่าตรงกับที่ผู้ใช้เห็น (ราคาอาจเปลี่ยนระหว่างดูหน้าทวน)
     const total = sumAmounts(installments);
     if (
@@ -383,6 +383,8 @@ export class BookingService {
       for (const slotId of [...dto.slotIds].sort((a, b) => a - b)) {
         await tx.$queryRaw`SELECT ParkingSlotID FROM ParkingSlot WITH (UPDLOCK, ROWLOCK) WHERE ParkingSlotID = ${slotId}`;
       }
+      // ตรวจซ้ำหลังล็อก: แอดมินอาจปิด/ลบช่องหรือปิดลานระหว่างที่ตรวจรอบแรก (ก่อนล็อก) กับตอนบันทึก
+      await this.assertSlotsBookable(tx, dto.slotIds, onBehalf);
       const sorted = keys.map((key) => key.serviceDate).sort();
       const wanted = new Set(
         keys.map((key) => `${key.serviceDate}:${key.roundIndex}`),
@@ -552,11 +554,13 @@ export class BookingService {
     }
   }
 
+  // client: ตรวจก่อนเริ่ม (this.prisma) และตรวจซ้ำใน transaction หลังล็อกแถวช่อง (tx)
   private async assertSlotsBookable(
+    client: PrismaService | Prisma.TransactionClient,
     slotIds: number[],
     onBehalf: boolean,
   ): Promise<SlotRow[]> {
-    const slots = await loadActiveSlots(this.prisma, {
+    const slots = await loadActiveSlots(client, {
       parkingSlotId: { in: slotIds },
     });
     const viewer = onBehalf ? 'CUSTOMER_SERVICE' : 'CUSTOMER';

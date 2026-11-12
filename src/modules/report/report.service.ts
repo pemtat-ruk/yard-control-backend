@@ -1,5 +1,4 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
 import { ApiException } from '../../common/api-exception.js';
 import { todayInBangkok } from '../../common/service-date.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
@@ -52,6 +51,8 @@ export type PaymentItem = {
   paidAt: string;
   purpose: 'BOOKING' | 'FINE';
   ref: string | null;
+  // ค่าปรับ: id ของใบ (หน้ารายงานเปิดรายละเอียดได้); ค่าบริการใช้ ref (= เลขที่การจอง) เปิดแทน
+  fineId: number | null;
   customerName: string | null;
   amount: number;
 };
@@ -112,15 +113,10 @@ export type Dashboard = {
   daily: { date: string; bookings: number; paidAmount: number }[];
 };
 
-const REPORT_BOOKING_INCLUDE = {
-  ...BOOKING_INCLUDE,
-  customer: {
-    select: { firstName: true, lastName: true, cusType: true },
-  },
-} satisfies Prisma.BookingHeaderInclude;
+// BOOKING_INCLUDE มีประเภทลูกค้า (cusType) อยู่แล้ว — รายงานใช้ include และ type เดียวกับการจอง
+const REPORT_BOOKING_INCLUDE = BOOKING_INCLUDE;
 
-type ReportBooking = BookingRecord &
-  Prisma.BookingHeaderGetPayload<{ include: typeof REPORT_BOOKING_INCLUDE }>;
+type ReportBooking = BookingRecord;
 
 // ลูกค้าจองเอง = ผู้สร้างคือลูกค้าเอง; นำเข้าไฟล์ = BookingChannel I; นอกนั้นฝ่ายบริการลูกค้าจองแทน
 function sourceOf(booking: ReportBooking): BookingSource {
@@ -276,6 +272,7 @@ export class ReportService {
         booking: { select: { customer } },
         fine: {
           select: {
+            id: true,
             fineNo: true,
             cusId: true,
             booking: { select: { customer } },
@@ -317,6 +314,7 @@ export class ReportService {
           paidAt: (payment.paidAt ?? from).toISOString(),
           purpose: isFine ? 'FINE' : 'BOOKING',
           ref: isFine ? (payment.fine?.fineNo ?? null) : payment.bookingNo,
+          fineId: isFine ? (payment.fine?.id ?? null) : null,
           customerName: owner
             ? customerName(owner)
             : (nameOf.get(payment.fine?.cusId ?? '') ?? null),

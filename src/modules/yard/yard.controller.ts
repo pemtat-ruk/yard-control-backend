@@ -138,6 +138,8 @@ export class YardController {
     return this.yardService.updateLot(user, id, dto);
   }
 
+  // บันทึกผังเพิ่ม/ลบช่องได้ — ผังของทุกคนที่เปิดอยู่ต้องโหลดใหม่ (เดิมขาดไป หน้าอื่นเห็นผังเก่าจนรีเฟรช)
+  @PublishesSlots()
   @Put('lots/:id/layout')
   @HttpCode(HttpStatus.NO_CONTENT)
   @RequirePermission('LAYOUT_EDIT')

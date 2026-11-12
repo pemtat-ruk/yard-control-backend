@@ -16,6 +16,14 @@ export type AuditView = {
   detail: Prisma.JsonValue;
 };
 
+// หน้าเว็บแสดงเลขหน้า 1 2 3 จึงต้องรู้จำนวนทั้งหมด
+export type AuditPage = {
+  items: AuditView[];
+  total: number;
+  page: number;
+  pageSize: number;
+};
+
 export type AuditEntry = {
   // รหัสผู้ทำรายการ: EmpCode หรือ CusId (null = ระบบทำเอง)
   actor: string | null;
@@ -48,32 +56,39 @@ export class AuditService {
     });
   }
 
-  // ใหม่สุดก่อน ทีละ PAGE_SIZE รายการ (โหลดต่อด้วย before)
-  async list(query: AuditQueryDto): Promise<AuditView[]> {
+  // ใหม่สุดก่อน หน้าละ PAGE_SIZE รายการ (หน้า 1 = ใหม่สุด) พร้อมจำนวนทั้งหมดสำหรับเลขหน้า
+  async list(query: AuditQueryDto): Promise<AuditPage> {
+    const page = query.page ?? 1;
     const actorCodes = await this.actorCodesMatching(query.q?.trim());
-    if (actorCodes?.length === 0) return [];
-    const rows = await this.prisma.auditLog.findMany({
-      where: {
-        ...(query.action ? { action: query.action } : {}),
-        ...(query.before ? { id: { lt: query.before } } : {}),
-        ...(query.from || query.to
-          ? {
-              createdDate: {
-                ...(query.from ? { gte: new Date(query.from) } : {}),
-                ...(query.to ? { lte: new Date(query.to) } : {}),
-              },
-            }
-          : {}),
-        ...(actorCodes ? { actorCode: { in: actorCodes } } : {}),
-      },
-      orderBy: { id: 'desc' },
-      take: PAGE_SIZE,
-    });
+    if (actorCodes?.length === 0) {
+      return { items: [], total: 0, page, pageSize: PAGE_SIZE };
+    }
+    const where: Prisma.AuditLogWhereInput = {
+      ...(query.action ? { action: query.action } : {}),
+      ...(query.from || query.to
+        ? {
+            createdDate: {
+              ...(query.from ? { gte: new Date(query.from) } : {}),
+              ...(query.to ? { lte: new Date(query.to) } : {}),
+            },
+          }
+        : {}),
+      ...(actorCodes ? { actorCode: { in: actorCodes } } : {}),
+    };
+    const [rows, total] = await Promise.all([
+      this.prisma.auditLog.findMany({
+        where,
+        orderBy: { id: 'desc' },
+        skip: (page - 1) * PAGE_SIZE,
+        take: PAGE_SIZE,
+      }),
+      this.prisma.auditLog.count({ where }),
+    ]);
     const people = await loadPeople(
       this.prisma,
       rows.map((row) => row.actorCode),
     );
-    return rows.map((row) => ({
+    const items = rows.map((row) => ({
       id: row.id,
       createdAt: row.createdDate.toISOString(),
       action: row.action,
@@ -87,6 +102,7 @@ export class AuditService {
         : null,
       detail: parseAuditDetail(row.detail),
     }));
+    return { items, total, page, pageSize: PAGE_SIZE };
   }
 
   // ค้นจากชื่อหรือรหัสพนักงาน — undefined = ไม่ได้ค้น
