@@ -9,6 +9,7 @@ import { AuditModule } from './modules/audit/audit.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { BookingModule } from './modules/booking/booking.module.js';
 import { EventsModule } from './modules/events/events.module.js';
+import { InspectionModule } from './modules/inspection/inspection.module.js';
 import { FineModule } from './modules/fine/fine.module.js';
 import { HealthModule } from './modules/health/health.module.js';
 import { JobsModule } from './modules/jobs/jobs.module.js';
@@ -37,6 +38,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
     LayoutModule,
     RoundsModule,
     EventsModule,
+    InspectionModule,
     AuthModule,
     HealthModule,
     BookingModule,

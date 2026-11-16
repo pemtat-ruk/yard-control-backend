@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Post } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { PublishesConfig } from '../events/publishes-config.js';
 import { CurrentUser, RequirePermission } from '../auth/auth.decorators.js';
 import type { AuthUser } from '../auth/auth.types.js';
 import { CreateRateDto } from './dto/create-rate.dto.js';
@@ -17,6 +18,7 @@ export class PricingController {
     return this.pricingService.list();
   }
 
+  @PublishesConfig()
   @Post()
   @ApiOperation({ summary: 'กำหนดอัตราใหม่ตามหนังสืออนุญาต' })
   create(

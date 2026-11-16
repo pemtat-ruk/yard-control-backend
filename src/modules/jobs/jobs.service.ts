@@ -29,6 +29,7 @@ import { fromDueColumns } from '../payment/domain/due.js';
 import { RoundsService } from '../rounds/rounds.service.js';
 import { SettingsService } from '../settings/settings.service.js';
 import { EventsService } from '../events/events.service.js';
+import { SlotStatusTransService } from '../inspection/slot-status-trans.service.js';
 import { sortedLabels } from '../yard/domain/slot-label.js';
 import {
   loadActiveSlots,
@@ -72,6 +73,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     private readonly settings: SettingsService,
     private readonly rounds: RoundsService,
     private readonly events: EventsService,
+    private readonly slotStatus: SlotStatusTransService,
   ) {}
 
   onModuleInit(): void {
@@ -92,6 +94,7 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
         expiredPayments: await this.expirePayments(now),
         cancelledDaily: await this.cancelOverdueDaily(now),
         notified: await this.notifyUsage(now),
+        slotStatus: await this.trackSlotStatus(now),
         paymentReminders: await this.notifyPaymentDue(now),
       };
       if (Object.values(result).some((count) => count > 0)) {
@@ -270,6 +273,69 @@ export class JobsService implements OnModuleInit, OnModuleDestroy {
     return employees
       .filter((employee) => isEmployeeActive(employee.empStatus))
       .map((employee) => employee.empCode);
+  }
+
+  // สถานะช่องตามการใช้งาน (ParkingSlotStatusTrans): เริ่มใช้ = OCCUPIED, ถึงเวลาแจ้งผู้ตรวจ = OVERTIME + งานตรวจ WAITING
+  // ใช้เงื่อนไขเดียวกับการแจ้งผู้ตรวจ (ชำระแล้ว, หมดเวลาไม่นาน, ไม่มีรอบจองต่อเนื่อง) — รันซ้ำทุกนาทีได้ มีแล้วข้าม
+  async trackSlotStatus(now: Date): Promise<number> {
+    const today = todayInBangkok(now);
+    const scheduleFor = await this.rounds.resolver();
+    const usages = await loadBookingUsages(
+      this.prisma,
+      { from: addDays(today, -1), to: today },
+      (date) => roundsPerDay(scheduleFor(date)),
+      CONFIRMED_BOOKING,
+    );
+    let changed = 0;
+    for (const usage of usages.filter((item) => item.paid)) {
+      for (const date of usage.dates) {
+        const { startsAt, endsAt } = usageWindow(
+          date,
+          usage.startRound,
+          usage.roundCount,
+          scheduleFor(date),
+        );
+        if (startsAt > now) continue;
+        const minutesLeft = (endsAt.getTime() - now.getTime()) / MS_PER_MINUTE;
+        const inUse = minutesLeft > 0;
+        const justEnded =
+          !inUse && minutesLeft > -OVERTIME_NOTIFY_WINDOW_MINUTES;
+        if (!inUse && !justEnded) continue;
+        const details = await this.slotStatus.lastDetails(
+          this.prisma,
+          usage.bookingNo,
+          date,
+          usage.slotIds,
+        );
+        if (inUse) {
+          changed += await this.slotStatus.markOccupied(
+            [...details.values()],
+            startsAt,
+          );
+          continue;
+        }
+        const continues = await continuesInNextRound(this.prisma, {
+          customerId: usage.customerId,
+          slotIds: usage.slotIds,
+          serviceDate: date,
+          startRound: usage.startRound,
+          roundCount: usage.roundCount,
+          schedule: scheduleFor(date),
+        });
+        if (continues) continue;
+        for (const detail of details.values()) {
+          if (
+            await this.slotStatus.markOvertime(
+              detail,
+              { startedAt: startsAt, endedAt: endsAt },
+              now,
+            )
+          )
+            changed += 1;
+        }
+      }
+    }
+    return changed;
   }
 
   // ข้อ 4: แจ้งผู้ขอใช้บริการก่อนหมดเวลา และแจ้งผู้ตรวจสอบเมื่อหมดเวลา

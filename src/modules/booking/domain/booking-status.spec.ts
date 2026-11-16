@@ -3,6 +3,7 @@ import {
   bookingStatusOf,
   cancelReasonOf,
   ticketNoFor,
+  bookingNoFragments,
 } from './booking-status.js';
 
 describe('booking status from SA codes', () => {
@@ -64,5 +65,25 @@ describe('ticket number', () => {
     expect(ticketNo).toBe('TK202611000120261110');
     expect(bookingNoOfTicket(ticketNo)).toBe('BK2026-11-0001');
     expect(bookingNoOfTicket('BK2026-11-0001')).toBeNull();
+  });
+});
+
+describe('bookingNoFragments', () => {
+  it('turns a booking number typed without dashes into the dashed parts', () => {
+    expect(bookingNoFragments('110044')).toEqual(['11-0044']);
+    expect(bookingNoFragments('2611 0044')).toEqual([
+      '2611-0044',
+      '26-11-0044',
+    ]);
+    expect(bookingNoFragments('bk2026110044')).toEqual([
+      '202611-0044',
+      '2026-11-0044',
+    ]);
+  });
+
+  it('leaves short numbers, names and dashed input to the normal search', () => {
+    expect(bookingNoFragments('0044')).toEqual([]);
+    expect(bookingNoFragments('สมชาย')).toEqual([]);
+    expect(bookingNoFragments('P4-12')).toEqual([]);
   });
 });

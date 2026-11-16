@@ -19,7 +19,17 @@ import { DATE_PATTERN } from '../../../common/service-date.js';
 import type { SlotBaseStatus } from '../domain/slot-status.js';
 
 const BASE_STATUSES: SlotBaseStatus[] = ['OPEN', 'RESERVED', 'CLOSED'];
-const INSPECTION_RESULTS = ['VACATED', 'STILL_PARKED'] as const;
+// ผลตรวจตาม Data Dictionary (ParkingInspection): VACATED = รถออก ช่องว่าง, VACATED_TAKEN = รถออก แต่มีรถอื่นจอดอยู่,
+// WARNING = จอดเกินจริง แจ้งเตือน (ต้องมีหมายเหตุ), STILL_PARKED = จอดเกินจริง ยังไม่ดำเนินการ — ปรับ = บันทึกค่าปรับ
+export const INSPECTION_RESULTS = [
+  'VACATED',
+  'VACATED_TAKEN',
+  'WARNING',
+  'STILL_PARKED',
+] as const;
+// ผลที่แปลว่ารถของการจองนี้ออกไปแล้ว (การใช้ช่องของการจองจบ)
+export const VACATED_RESULTS = ['VACATED', 'VACATED_TAKEN'];
+const INSPECTION_NOTE_MAX_LENGTH = 300;
 const CODE_MAX_LENGTH = 20;
 // ช่องใหม่ต่อการบันทึกผังหนึ่งครั้ง (ลานจริงใหญ่สุด 112 ช่อง)
 const NEW_SLOTS_MAX = 200;
@@ -186,4 +196,29 @@ export class RecordInspectionDto {
   @ApiProperty({ enum: INSPECTION_RESULTS })
   @IsIn(INSPECTION_RESULTS)
   result: (typeof INSPECTION_RESULTS)[number];
+
+  @ApiPropertyOptional({ description: 'หมายเหตุ (บังคับเมื่อแจ้งเตือน)' })
+  @IsOptional()
+  @IsString()
+  @MaxLength(INSPECTION_NOTE_MAX_LENGTH)
+  note?: string;
+}
+
+const INSPECTION_STATUSES = ['WAITING', 'COMPLETED'] as const;
+
+// ประวัติงานตรวจหน้างาน: กรองตามสถานะงาน + โหลดต่อ (before = id ของรายการสุดท้ายที่มี)
+export class ListInspectionsQueryDto {
+  @ApiPropertyOptional({ enum: INSPECTION_STATUSES })
+  @IsOptional()
+  @IsIn(INSPECTION_STATUSES)
+  status?: (typeof INSPECTION_STATUSES)[number];
+
+  @ApiPropertyOptional({
+    description: 'โหลดต่อ: เฉพาะรายการที่ id น้อยกว่านี้',
+  })
+  @IsOptional()
+  @Type(() => Number)
+  @IsInt()
+  @Min(1)
+  before?: number;
 }

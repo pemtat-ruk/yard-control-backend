@@ -44,6 +44,7 @@ import {
 import {
   BOOKING_ACTIVE,
   BOOKING_TYPE_CODE,
+  bookingNoFragments,
   bookingNoOfTicket,
   CONFIRMED_BOOKING,
   isConfirmed,
@@ -67,6 +68,7 @@ import {
   type RoundSchedule,
 } from './domain/rounds.js';
 import type {
+  BookingFilterQueryDto,
   BookingScope,
   CreateBookingDto,
   ListBookingsQueryDto,
@@ -143,6 +145,53 @@ function slotKeywordFilter(keyword: string): Prisma.ParkingSlotWhereInput {
   return parsed
     ? { slot, parking: { extra: { code: { equals: parsed.lot } } } }
     : { slot };
+}
+
+// ใครเห็นอะไร + คำค้น + ลาน + รูปแบบการชำระ — ใช้ร่วมกันทั้งรายการและจำนวนรวม ให้นับตรงกับที่แสดง
+function filterWhere(
+  user: AuthUser,
+  query: BookingFilterQueryDto,
+): Prisma.BookingHeaderWhereInput {
+  const keyword = query.q?.trim();
+  const isStaff = user.type === 'EMPLOYEE';
+  const ticketBookingNo = keyword ? bookingNoOfTicket(keyword) : null;
+  // ค้นจากเลขที่การจอง เลขที่ตั๋ว (พิมพ์หรือยิงบาร์โค้ดที่ป้อม) หรือรหัสช่อง; พนักงานค้นจากชื่อ/เบอร์ลูกค้าได้ด้วย
+  const search: Prisma.BookingHeaderWhereInput = keyword
+    ? {
+        OR: [
+          { bookingNo: { contains: keyword } },
+          // พิมพ์เลขที่ติดกันไม่มีขีด (110044) ก็เจอ
+          ...bookingNoFragments(keyword).map((fragment) => ({
+            bookingNo: { contains: fragment },
+          })),
+          ...(ticketBookingNo ? [{ bookingNo: ticketBookingNo }] : []),
+          { details: { some: { slot: slotKeywordFilter(keyword) } } },
+          ...(isStaff
+            ? [
+                { customer: { firstName: { contains: keyword } } },
+                { customer: { lastName: { contains: keyword } } },
+                { customer: { telephone: { contains: keyword } } },
+              ]
+            : []),
+        ],
+      }
+    : {};
+  return {
+    AND: [
+      isStaff ? {} : { bookingCusId: user.id },
+      search,
+      query.lot
+        ? {
+            details: {
+              some: {
+                slot: { parking: { extra: { code: { equals: query.lot } } } },
+              },
+            },
+          }
+        : {},
+      query.plan ? { paymentType: PAYMENT_TYPE_CODE[query.plan] } : {},
+    ],
+  };
 }
 
 function scopeWhere(
@@ -338,7 +387,11 @@ export class BookingService {
         },
         now,
       );
-    const slots = await this.assertSlotsBookable(this.prisma, dto.slotIds, onBehalf);
+    const slots = await this.assertSlotsBookable(
+      this.prisma,
+      dto.slotIds,
+      onBehalf,
+    );
     // ยอดคำนวณที่ server เสมอ ค่าจาก client ใช้แค่ตรวจว่าตรงกับที่ผู้ใช้เห็น (ราคาอาจเปลี่ยนระหว่างดูหน้าทวน)
     const total = sumAmounts(installments);
     if (
@@ -594,38 +647,13 @@ export class BookingService {
     query: ListBookingsQueryDto,
     now: Date = new Date(),
   ): Promise<BookingView[]> {
-    const keyword = query.q?.trim();
-    const isStaff = user.type === 'EMPLOYEE';
     const scope = query.scope ?? 'ALL';
-    const ticketBookingNo = keyword ? bookingNoOfTicket(keyword) : null;
-    // ค้นจากเลขที่การจอง เลขที่ตั๋ว (พิมพ์หรือยิงบาร์โค้ดที่ป้อม) หรือรหัสช่อง; พนักงานค้นจากชื่อ/เบอร์ลูกค้าได้ด้วย
-    const search: Prisma.BookingHeaderWhereInput = keyword
-      ? {
-          OR: [
-            { bookingNo: { contains: keyword } },
-            ...(ticketBookingNo ? [{ bookingNo: ticketBookingNo }] : []),
-            {
-              details: {
-                some: { slot: slotKeywordFilter(keyword) },
-              },
-            },
-            ...(isStaff
-              ? [
-                  { customer: { firstName: { contains: keyword } } },
-                  { customer: { lastName: { contains: keyword } } },
-                  { customer: { telephone: { contains: keyword } } },
-                ]
-              : []),
-          ],
-        }
-      : {};
     const today = todayInBangkok(now);
     const paged = scope === 'ALL';
     const bookings = await this.prisma.bookingHeader.findMany({
       where: {
         AND: [
-          isStaff ? {} : { bookingCusId: user.id },
-          search,
+          filterWhere(user, query),
           scopeWhere(scope, today),
           paged && query.before ? { bookingNo: { lt: query.before } } : {},
         ],
@@ -638,6 +666,17 @@ export class BookingService {
     return bookings.map((booking) =>
       toBookingView(booking, now, today, scheduleFor),
     );
+  }
+
+  // จำนวนการจองทั้งหมดที่ตรงตัวกรอง (ไม่ตัดหน้า) — หน้ารายการใช้นับ "ผ่านไปแล้ว" ให้ครบทั้งระบบ
+  async count(
+    user: AuthUser,
+    query: BookingFilterQueryDto,
+  ): Promise<{ total: number }> {
+    const total = await this.prisma.bookingHeader.count({
+      where: filterWhere(user, query),
+    });
+    return { total };
   }
 
   async get(

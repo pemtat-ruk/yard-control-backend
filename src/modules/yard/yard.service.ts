@@ -7,6 +7,11 @@ import {
   toDbDate,
   todayInBangkok,
 } from '../../common/service-date.js';
+import {
+  SlotStatusTransService,
+  type InspectionAction,
+  type InspectionResult,
+} from '../inspection/slot-status-trans.service.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import type { AuthUser } from '../auth/auth.types.js';
@@ -51,6 +56,7 @@ import type {
   UpdateLotLayoutDto,
   UpdateSlotStatusDto,
 } from './dto/yard.dto.js';
+import { VACATED_RESULTS } from './dto/yard.dto.js';
 import {
   ACTIVE_LOT,
   HOLDING_BOOKING,
@@ -134,6 +140,17 @@ export type DayBoard = {
 // บล็อกการใช้งานของวันก่อนหน้ายังอาจค้างสถานะหมดเวลาอยู่ จึงย้อนดูการจองถึง 2 วันบริการ
 const LIVE_LOOKBACK_DAYS = 2;
 
+// ผลตรวจหน้าจอ → ผลและการดำเนินการใน ParkingInspection (null = ยังไม่ดำเนินการ งานยังรอ)
+const INSPECTION_OUTCOME: Record<
+  RecordInspectionDto['result'],
+  { result: InspectionResult; action: InspectionAction | null }
+> = {
+  VACATED: { result: 'AVAILABLE', action: 'NO_ACTION' },
+  VACATED_TAKEN: { result: 'OCCUPIED', action: 'NO_ACTION' },
+  WARNING: { result: 'OVERTIME', action: 'WARNING' },
+  STILL_PARKED: { result: 'OVERTIME', action: null },
+};
+
 export function viewerOf(user: AuthUser): SlotViewer {
   if (hasPermission(user, 'SLOT_INSPECT')) return 'INSPECTOR';
   if (hasPermission(user, 'BOOKING_CREATE_ON_BEHALF'))
@@ -189,6 +206,7 @@ export class YardService {
     private readonly audit: AuditService,
     private readonly rounds: RoundsService,
     private readonly layout: LayoutService,
+    private readonly slotStatus: SlotStatusTransService,
   ) {}
 
   private async perDay(): Promise<(serviceDate: string) => number> {
@@ -424,7 +442,10 @@ export class YardService {
         await this.perDay(),
       ),
       this.prisma.slotInspection.findMany({
-        where: { result: 'VACATED', usageDate: { gte: toDbDate(since) } },
+        where: {
+          result: { in: VACATED_RESULTS },
+          usageDate: { gte: toDbDate(since) },
+        },
         select: { parkingSlotId: true, bookingNo: true, usageDate: true },
       }),
       this.rounds.resolver(),
@@ -538,6 +559,15 @@ export class YardService {
     user: AuthUser,
     dto: RecordInspectionDto,
   ): Promise<{ id: number }> {
+    const note = dto.note?.trim() ?? '';
+    // แจ้งเตือนต้องบอกเหตุผล (Data Dictionary: เลือกแจ้งเตือน ระบบต้องบังคับใส่หมายเหตุ)
+    if (dto.result === 'WARNING' && note === '') {
+      throw new ApiException(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'INSPECTION_NOTE_REQUIRED',
+        'A note is required when warning the customer',
+      );
+    }
     const used = await this.prisma.bookingDetail.count({
       where: {
         bookingNo: dto.bookingId,
@@ -563,6 +593,21 @@ export class YardService {
       const inspection = await tx.slotInspection.create({
         data: { ...key, inspectedBy: user.id },
       });
+      // งานตรวจหน้างาน (ParkingInspection): ผลตรวจ + การดำเนินการตาม Data Dictionary
+      const outcome = INSPECTION_OUTCOME[dto.result];
+      await this.slotStatus.recordResult(
+        tx,
+        {
+          bookingNo: dto.bookingId,
+          slotId: dto.slotId,
+          serviceDate: dto.serviceDate,
+        },
+        outcome.result,
+        outcome.action,
+        user.id,
+        new Date(),
+        { remark: note || undefined },
+      );
       return { id: inspection.id };
     });
   }
@@ -587,7 +632,20 @@ export class YardService {
           : 'Only the inspector who recorded this result can undo it',
       );
     }
-    await this.prisma.slotInspection.delete({ where: { id } });
+    // งานตรวจกลับเป็นรอตรวจ สถานะช่องกลับเป็นหมดเวลา — ลบผลกับย้อนสถานะพร้อมกัน
+    await this.prisma.$transaction(async (tx) => {
+      await tx.slotInspection.delete({ where: { id } });
+      await this.slotStatus.reopen(
+        tx,
+        {
+          bookingNo: inspection.bookingNo,
+          slotId: Number(inspection.parkingSlotId),
+          serviceDate: fromDbDate(inspection.usageDate),
+        },
+        user.id,
+        now,
+      );
+    });
     await this.audit.record({
       actor: user.id,
       action: 'INSPECTION_UNDO',

@@ -24,6 +24,7 @@ import {
   UpdateLotDto,
   UpdateLotLayoutDto,
   UpdateSlotStatusDto,
+  ListInspectionsQueryDto,
 } from './dto/yard.dto.js';
 import {
   YardService,
@@ -35,11 +36,29 @@ import {
   type SlotView,
 } from './yard.service.js';
 import { PublishesSlots } from '../events/publishes-slots.js';
+import {
+  SlotStatusTransService,
+  type InspectionView,
+} from '../inspection/slot-status-trans.service.js';
 
 @ApiTags('yard')
 @Controller('yard')
 export class YardController {
-  constructor(private readonly yardService: YardService) {}
+  constructor(
+    private readonly yardService: YardService,
+    private readonly slotStatus: SlotStatusTransService,
+  ) {}
+
+  @Get('inspections')
+  @RequirePermission('SLOT_INSPECT', 'REPORT_VIEW')
+  @ApiOperation({
+    summary: 'ประวัติงานตรวจหน้างาน (ParkingInspection) ใหม่สุดก่อน',
+  })
+  inspections(
+    @Query() query: ListInspectionsQueryDto,
+  ): Promise<InspectionView[]> {
+    return this.slotStatus.listInspections(query);
+  }
 
   @Get('availability')
   @ApiOperation({ summary: 'สถานะช่องจอด ณ ช่วงเวลาที่จะจอง' })

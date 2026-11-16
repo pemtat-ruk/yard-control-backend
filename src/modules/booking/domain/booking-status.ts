@@ -82,6 +82,35 @@ export function ticketNoFor(bookingNo: string, serviceDate: string): string {
 
 const TICKET_PATTERN = /^TK(\d{4})(\d{2})(\d{4})\d{8}$/;
 
+const SEQUENCE_DIGITS = 4;
+const MONTH_DIGITS = 2;
+// พิมพ์ติดกันอย่างน้อยเท่านี้หลักถึงลองใส่ขีด (สั้นกว่านี้ค้นแบบ contains ปกติก็เจอเลขลำดับอยู่แล้ว)
+const MIN_JOINED_DIGITS = SEQUENCE_DIGITS + 1;
+const MIN_WITH_MONTH = SEQUENCE_DIGITS + MONTH_DIGITS + 1;
+
+// เลขที่การจองที่พิมพ์ติดกันไม่มีขีด ("110044", "2611 0044", "bk202611-0044") → ส่วนของเลขที่จริงที่มีขีด
+// ("11-0044", "26-11-0044") ใช้ค้นแบบ contains คู่กับคำเดิม — พนักงานรับโทรศัพท์มักจดเลขติดกัน
+export function bookingNoFragments(text: string): string[] {
+  const digits = text
+    .trim()
+    .toUpperCase()
+    .replace(/^BK/, '')
+    .replace(/[\s-]/g, '');
+  if (!/^\d+$/.test(digits) || digits.length < MIN_JOINED_DIGITS) return [];
+  const sequence = digits.slice(-SEQUENCE_DIGITS);
+  const fragments = [`${digits.slice(0, -SEQUENCE_DIGITS)}-${sequence}`];
+  if (digits.length >= MIN_WITH_MONTH) {
+    const month = digits.slice(
+      -SEQUENCE_DIGITS - MONTH_DIGITS,
+      -SEQUENCE_DIGITS,
+    );
+    fragments.push(
+      `${digits.slice(0, -SEQUENCE_DIGITS - MONTH_DIGITS)}-${month}-${sequence}`,
+    );
+  }
+  return fragments;
+}
+
 // เลขตั๋ว (พิมพ์หรือยิงบาร์โค้ดที่ป้อม) → เลขใบจอง
 export function bookingNoOfTicket(text: string): string | null {
   const match = TICKET_PATTERN.exec(text.trim().toUpperCase());

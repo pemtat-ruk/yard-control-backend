@@ -2,9 +2,18 @@ import { HttpStatus, Injectable } from '@nestjs/common';
 import type { Prisma } from '@prisma/client';
 import { ApiException } from '../../common/api-exception.js';
 import { nextDocumentNo } from '../../common/document-no.js';
-import { fromDbDate } from '../../common/service-date.js';
+import {
+  addDays,
+  bangkokInstant,
+  fromDbDate,
+} from '../../common/service-date.js';
+import { SlotStatusTransService } from '../inspection/slot-status-trans.service.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
-import { dbSlotLabel, SLOT_WITH_LOT } from '../yard/domain/slot-label.js';
+import {
+  dbSlotLabel,
+  parseSlotLabel,
+  SLOT_WITH_LOT,
+} from '../yard/domain/slot-label.js';
 import { AuditService } from '../audit/audit.service.js';
 import type { AuthUser } from '../auth/auth.types.js';
 import { customerName, userTypeOf } from '../auth/domain/customer.js';
@@ -23,12 +32,87 @@ import {
 } from './domain/fine-amount.js';
 import type {
   CreateFineDto,
+  FineFilterQueryDto,
   FineTargetDto,
   ListFinesQueryDto,
 } from './dto/create-fine.dto.js';
 import { storedVat, type VatBreakdown } from '../payment/domain/vat.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+// จำนวนและยอดรวมของค่าปรับที่ตรงตัวกรอง (ทั้งระบบ ไม่ตัดหน้า)
+export type FineCounts = {
+  total: number;
+  unpaid: number;
+  paid: number;
+  unpaidAmount: number;
+  paidAmount: number;
+};
+
+const PAID_WHERE: Prisma.FineWhereInput = { payment: { status: 'PAID' } };
+const UNPAID_WHERE: Prisma.FineWhereInput = { NOT: PAID_WHERE };
+// cusType ของลูกค้าเสื้อเขียว — อื่นๆ (รวมว่าง) = ผู้ซื้อ ตรงกับ userTypeOf
+const LABOR_CUS_TYPE = 'Labor';
+
+// คำค้นที่เป็นรหัสช่อง: "P4-12" = ช่อง 12 ของลาน P4, "P4" = ทั้งลาน P4, "12" = ช่องที่มีเลขนี้ทุกลาน
+function slotKeywordWhere(keyword: string): Prisma.FineWhereInput[] {
+  const parsed = parseSlotLabel(keyword);
+  if (parsed) {
+    return [
+      {
+        detail: {
+          slot: {
+            slot: { contains: parsed.code },
+            parking: { extra: { code: { equals: parsed.lot } } },
+          },
+        },
+      },
+    ];
+  }
+  return [
+    { detail: { slot: { slot: { contains: keyword } } } },
+    { detail: { slot: { parking: { extra: { code: { equals: keyword } } } } } },
+  ];
+}
+
+// ใครเห็นอะไร + คำค้น + ประเภทลูกค้า + ช่วงวันที่บันทึก (วันตามเวลาไทย) — ใช้ร่วมกันทั้งรายการและจำนวน
+function fineFilterWhere(
+  user: AuthUser,
+  query: FineFilterQueryDto,
+): Prisma.FineWhereInput {
+  const keyword = query.q?.trim();
+  const labor = { cusType: LABOR_CUS_TYPE };
+  return {
+    AND: [
+      user.type === 'EMPLOYEE' ? {} : { cusId: user.id },
+      keyword
+        ? {
+            OR: [
+              { fineNo: { contains: keyword } },
+              { bookingNo: { contains: keyword } },
+              ...slotKeywordWhere(keyword),
+              { booking: { customer: { firstName: { contains: keyword } } } },
+              { booking: { customer: { lastName: { contains: keyword } } } },
+            ],
+          }
+        : {},
+      query.customerType === 'GREEN_SHIRT'
+        ? { booking: { customer: labor } }
+        : {},
+      query.customerType === 'BUYER'
+        ? {
+            booking: {
+              customer: { OR: [{ cusType: null }, { NOT: labor }] },
+            },
+          }
+        : {},
+      query.from ? { createdDate: { gte: bangkokInstant(query.from) } } : {},
+      query.to
+        ? { createdDate: { lt: bangkokInstant(addDays(query.to, 1)) } }
+        : {},
+    ],
+  };
+}
 // ค่าปรับทีละหน้า (โหลดต่อด้วย before)
 const LIST_LIMIT = 50;
 
@@ -128,6 +212,7 @@ export class FineService {
     private readonly settings: SettingsService,
     private readonly rounds: RoundsService,
     private readonly events: EventsService,
+    private readonly slotStatus: SlotStatusTransService,
   ) {}
 
   private async customersOf(
@@ -277,6 +362,20 @@ export class FineService {
           paymentId: payment.id,
         },
       });
+      // งานตรวจหน้างาน: ปิดงานด้วยผล "จอดเกินจริง" + ดำเนินการ "ปรับ" พร้อมเลขที่ค่าปรับ
+      await this.slotStatus.recordResult(
+        tx,
+        {
+          bookingNo: booking.bookingNo,
+          slotId: Number(detail.parkingSlotId),
+          serviceDate: fromDbDate(detail.usageDate),
+        },
+        'OVERTIME',
+        'FINE',
+        user.id,
+        now,
+        { fineNo: fine.fineNo },
+      );
       // แจ้งลูกค้าในเว็บ: ค่าปรับค้างชำระทำให้จองใหม่ไม่ได้ ลูกค้าต้องรู้แม้ไม่ได้อยู่หน้างาน
       const slot = await tx.parkingSlot.findUniqueOrThrow({
         where: { parkingSlotId: detail.parkingSlotId },
@@ -367,17 +466,10 @@ export class FineService {
     const fines = await this.prisma.fine.findMany({
       where: {
         AND: [
-          user.type === 'EMPLOYEE' ? {} : { cusId: user.id },
-          query.unpaid ? { NOT: { payment: { status: 'PAID' } } } : {},
+          fineFilterWhere(user, query),
+          query.unpaid ? UNPAID_WHERE : {},
+          !query.unpaid && query.paid ? PAID_WHERE : {},
           !query.unpaid && query.before ? { id: { lt: query.before } } : {},
-          query.q?.trim()
-            ? {
-                OR: [
-                  { fineNo: { contains: query.q.trim() } },
-                  { bookingNo: { contains: query.q.trim() } },
-                ],
-              }
-            : {},
         ],
       },
       include: FINE_INCLUDE,
@@ -386,6 +478,32 @@ export class FineService {
     });
     const customers = await this.customersOf(fines);
     return fines.map((fine) => toFineView(fine, customers));
+  }
+
+  // จำนวนค่าปรับทั้งหมดที่ตรงตัวกรอง แยกชำระแล้ว/ค้างชำระ (ไม่ตัดหน้า) — ตัวเลขบนชิปของหน้ารายการ
+  async count(user: AuthUser, query: FineFilterQueryDto): Promise<FineCounts> {
+    const where = fineFilterWhere(user, query);
+    const [all, paid] = await Promise.all([
+      this.prisma.fine.aggregate({
+        where,
+        _count: { _all: true },
+        _sum: { amount: true },
+      }),
+      this.prisma.fine.aggregate({
+        where: { AND: [where, PAID_WHERE] },
+        _count: { _all: true },
+        _sum: { amount: true },
+      }),
+    ]);
+    const allAmount = Number(all._sum.amount ?? 0);
+    const paidAmount = Number(paid._sum.amount ?? 0);
+    return {
+      total: all._count._all,
+      paid: paid._count._all,
+      unpaid: all._count._all - paid._count._all,
+      paidAmount,
+      unpaidAmount: allAmount - paidAmount,
+    };
   }
 
   // ใบเดียว (หน้าใบเสร็จค่าปรับ) — ผู้ขอใช้บริการเปิดได้เฉพาะของตนเอง ของคนอื่น = ไม่พบ

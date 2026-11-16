@@ -26,6 +26,7 @@ import {
 import {
   CreateBookingDto,
   PayDaysDto,
+  BookingFilterQueryDto,
   ListBookingsQueryDto,
   SearchQueryDto,
 } from './dto/create-booking.dto.js';
@@ -74,6 +75,18 @@ export class BookingController {
     @Query() query: ListBookingsQueryDto,
   ): Promise<BookingView[]> {
     return this.bookingService.list(user, query);
+  }
+
+  // ต้องอยู่ก่อน bookings/:id ไม่เช่นนั้น "count" จะถูกอ่านเป็น id
+  @Get('bookings/count')
+  @ApiOperation({
+    summary: 'จำนวนการจองทั้งหมดที่ตรงตัวกรอง (ไม่ตัดหน้า)',
+  })
+  count(
+    @CurrentUser() user: AuthUser,
+    @Query() query: BookingFilterQueryDto,
+  ): Promise<{ total: number }> {
+    return this.bookingService.count(user, query);
   }
 
   // ต้องอยู่ก่อน bookings/:id ไม่เช่นนั้น "schedule" จะถูกอ่านเป็น id

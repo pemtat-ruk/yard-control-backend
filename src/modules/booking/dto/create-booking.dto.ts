@@ -17,6 +17,8 @@ import { DATE_PATTERN } from '../../../common/service-date.js';
 import type { PaymentPlan } from '../../payment/domain/schedule.js';
 
 const PAYMENT_PLANS: PaymentPlan[] = ['FULL', 'DAILY'];
+const LOT_CODE_MAX_LENGTH = 20;
+const LOT_CODE_FILTER_PATTERN = /^[A-Za-z0-9/]+$/;
 const MAX_SLOTS_PER_BOOKING = 50;
 const MAX_DAYS_PER_PAYMENT = 366;
 const SEARCH_MAX_LENGTH = 50;
@@ -110,7 +112,24 @@ export class SearchQueryDto {
 export const BOOKING_SCOPES = ['ALL', 'PENDING', 'ACTIVE'] as const;
 export type BookingScope = (typeof BOOKING_SCOPES)[number];
 
-export class ListBookingsQueryDto extends SearchQueryDto {
+// ตัวกรองที่ใช้ทั้งรายการและจำนวนรวม — กรองที่ server จะได้ครบทุกรายการ ไม่ใช่แค่หน้าที่โหลดแล้ว
+export class BookingFilterQueryDto extends SearchQueryDto {
+  @ApiPropertyOptional({
+    description: 'รหัสลาน เช่น P5 — เฉพาะการจองที่มีช่องในลานนี้',
+  })
+  @IsOptional()
+  @IsString()
+  @MaxLength(LOT_CODE_MAX_LENGTH)
+  @Matches(LOT_CODE_FILTER_PATTERN)
+  lot?: string;
+
+  @ApiPropertyOptional({ enum: PAYMENT_PLANS })
+  @IsOptional()
+  @IsIn(PAYMENT_PLANS)
+  plan?: PaymentPlan;
+}
+
+export class ListBookingsQueryDto extends BookingFilterQueryDto {
   @ApiPropertyOptional({ enum: BOOKING_SCOPES, default: 'ALL' })
   @IsOptional()
   @IsIn(BOOKING_SCOPES)

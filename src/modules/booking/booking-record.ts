@@ -41,6 +41,8 @@ export type BookingView = {
   startRound: number;
   roundCount: number;
   slots: string[];
+  // id ของช่อง (ไม่ซ้ำ เรียงจากน้อยไปมาก) — ลิงก์ "จองเหมือนครั้งก่อน" ส่งไปเลือกช่องเดิมในหน้าจอง
+  slotIds: number[];
   totalAmount: number;
   paidAmount: number;
   // QR ที่รอสแกน และวันบริการที่ QR นี้ชำระ (dates)
@@ -164,6 +166,9 @@ export function toBookingView(
     startRound: shape.startRound,
     roundCount: shape.roundCount,
     slots: sortedDbLabels(booking.details.map((detail) => detail.slot)),
+    slotIds: [
+      ...new Set(booking.details.map((detail) => Number(detail.parkingSlotId))),
+    ].sort((a, b) => a - b),
     totalAmount: Number(booking.totalAmount),
     paidAmount: sumAmounts(days.filter((day) => day.paid)),
     pendingPayment: pending

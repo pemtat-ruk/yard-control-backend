@@ -448,6 +448,23 @@ async function seedYard(prisma: PrismaClient): Promise<void> {
         create: { parkingId, slot: code, createdBy: SEED_BY },
       });
       slotIds.push(slot.parkingSlotId);
+      // ช่องสงวนสิทธิ์ตั้งต้น — ตั้งครั้งเดียว: ช่องที่มีสถานะที่ตั้งด้วยมืออยู่แล้ว (แอดมินเปิด/ปิดเอง) ไม่ทับ
+      if (lot.reserved?.slots.includes(code)) {
+        const controlled = await prisma.parkingSlotControl.findFirst({
+          where: { parkingSlotId: slot.parkingSlotId },
+        });
+        if (!controlled) {
+          await prisma.parkingSlotControl.create({
+            data: {
+              parkingSlotId: slot.parkingSlotId,
+              slotStatusCode: 'RESERVED',
+              startDateTime: new Date(),
+              reason: lot.reserved.reason,
+              createdBy: SEED_BY,
+            },
+          });
+        }
+      }
     }
     const version = await prisma.parkingLayoutVersion.findFirst({
       where: { parkingId },

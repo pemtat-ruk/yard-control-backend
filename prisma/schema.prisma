@@ -285,6 +285,10 @@ model ParkingSlot {
   bookings    BookingDetail[]
   inspections SlotInspection[]
 
+  statusTrans ParkingSlotStatusTrans[]
+
+  statusHistory ParkingSlotStatusTransHistory[]
+
   @@unique([parkingId, slot])
   @@map("ParkingSlot")
 }
@@ -348,6 +352,11 @@ model ParkingSlotStatus {
 
   controls ParkingSlotControl[]
 
+  trans ParkingSlotStatusTrans[]
+
+  historyOld ParkingSlotStatusTransHistory[] @relation("StatusHistoryOld")
+  historyNew ParkingSlotStatusTransHistory[] @relation("StatusHistoryNew")
+
   @@map("ParkingSlotStatus")
 }
 
@@ -380,6 +389,10 @@ model BookingRound {
 
   bookings     BookingDetail[]
   slotControls ParkingSlotControl[]
+
+  statusTrans ParkingSlotStatusTrans[]
+
+  statusHistory ParkingSlotStatusTransHistory[]
 
   @@unique([roundNo, roundSequence])
   @@map("BookingRound")
@@ -468,22 +481,26 @@ model BookingHeader {
 // 1 แถว = 1 ช่อง × 1 วันใช้งาน × 1 รอบ
 // การจองที่ยกเลิกยังเก็บแถวไว้ จึงกันจองซ้อนด้วยการล็อกแถว ParkingSlot ตอนจอง (booking.service) ไม่ใช่ unique
 model BookingDetail {
-  bookingDetailId     BigInt    @id @default(autoincrement()) @map("BookingDetailID")
-  bookingNo           String    @map("BookingNo") @db.VarChar(14)
-  usageDate           DateTime  @map("UsageDate") @db.Date
-  parkingSlotId       BigInt    @map("ParkingSlotID")
-  roundId             BigInt    @map("RoundID")
-  amount              Decimal   @map("Amount") @db.Decimal(10, 2) // ราคา ณ วันที่จอง
-  paidAt              DateTime? @map("PaidAt") @db.DateTime
-  remark              String?   @map("Remark") @db.NVarChar(500)
-  updatedBy           String?   @map("UpdatedBy") @db.NVarChar(30)
-  updatedDate         DateTime? @map("UpdatedDate") @db.DateTime
+  bookingDetailId BigInt    @id @default(autoincrement()) @map("BookingDetailID")
+  bookingNo       String    @map("BookingNo") @db.VarChar(14)
+  usageDate       DateTime  @map("UsageDate") @db.Date
+  parkingSlotId   BigInt    @map("ParkingSlotID")
+  roundId         BigInt    @map("RoundID")
+  amount          Decimal   @map("Amount") @db.Decimal(10, 2) // ราคา ณ วันที่จอง
+  paidAt          DateTime? @map("PaidAt") @db.DateTime
+  remark          String?   @map("Remark") @db.NVarChar(500)
+  updatedBy       String?   @map("UpdatedBy") @db.NVarChar(30)
+  updatedDate     DateTime? @map("UpdatedDate") @db.DateTime
 
-  booking    BookingHeader     @relation(fields: [bookingNo], references: [bookingNo], onDelete: NoAction, onUpdate: NoAction)
-  slot       ParkingSlot       @relation(fields: [parkingSlotId], references: [parkingSlotId], onDelete: NoAction, onUpdate: NoAction)
-  round      BookingRound      @relation(fields: [roundId], references: [roundId], onDelete: NoAction, onUpdate: NoAction)
-  schedules  PaymentSchedule[]
-  fines      Fine[]
+  booking   BookingHeader     @relation(fields: [bookingNo], references: [bookingNo], onDelete: NoAction, onUpdate: NoAction)
+  slot      ParkingSlot       @relation(fields: [parkingSlotId], references: [parkingSlotId], onDelete: NoAction, onUpdate: NoAction)
+  round     BookingRound      @relation(fields: [roundId], references: [roundId], onDelete: NoAction, onUpdate: NoAction)
+  schedules PaymentSchedule[]
+  fines     Fine[]
+
+  statusTrans ParkingSlotStatusTrans[]
+
+  statusHistory ParkingSlotStatusTransHistory[]
 
   @@index([parkingSlotId, usageDate, roundId])
   @@index([bookingNo])
@@ -551,18 +568,18 @@ model BookingHeaderHistory {
 }
 
 model BookingDetailHistory {
-  id                  BigInt    @id @default(autoincrement()) @map("ID")
-  historyGroupId      Int       @map("HistoryGroupID")
-  bookingDetailId     BigInt    @map("BookingDetailID")
-  bookingNo           String    @map("BookingNo") @db.VarChar(14)
-  usageDate           DateTime  @map("UsageDate") @db.Date
-  parkingSlotId       BigInt    @map("ParkingSlotID")
-  roundId             BigInt    @map("RoundID")
-  amount              Decimal   @map("Amount") @db.Decimal(10, 2)
-  paidAt              DateTime? @map("PaidAt") @db.DateTime
-  remark              String?   @map("Remark") @db.NVarChar(500)
-  updatedBy           String?   @map("UpdatedBy") @db.NVarChar(30)
-  updatedDate         DateTime? @map("UpdatedDate") @db.DateTime
+  id              BigInt    @id @default(autoincrement()) @map("ID")
+  historyGroupId  Int       @map("HistoryGroupID")
+  bookingDetailId BigInt    @map("BookingDetailID")
+  bookingNo       String    @map("BookingNo") @db.VarChar(14)
+  usageDate       DateTime  @map("UsageDate") @db.Date
+  parkingSlotId   BigInt    @map("ParkingSlotID")
+  roundId         BigInt    @map("RoundID")
+  amount          Decimal   @map("Amount") @db.Decimal(10, 2)
+  paidAt          DateTime? @map("PaidAt") @db.DateTime
+  remark          String?   @map("Remark") @db.NVarChar(500)
+  updatedBy       String?   @map("UpdatedBy") @db.NVarChar(30)
+  updatedDate     DateTime? @map("UpdatedDate") @db.DateTime
 
   @@index([bookingNo, historyGroupId])
   @@map("BookingDetailHistory")
@@ -652,7 +669,7 @@ model Receipt {
 // ยังไม่มี FineRate / PaymentStatus / Blacklist ตามเอกสาร (รอ SA บอกหน่วยของอัตราค่าปรับ) — สถานะชำระอ่านจาก PaymentTransaction
 model Fine {
   id              Int       @id @default(autoincrement()) @map("ID")
-  fineNo          String    @unique @map("FineNo") @db.NVarChar(30)
+  fineNo          String    @unique @map("FineNo") @db.VarChar(13) // F2026-11-0001 (Data Dictionary: varchar(13))
   cusId           String?   @map("CusId") @db.NVarChar(6)
   bookingNo       String?   @map("BookingNo") @db.VarChar(14)
   bookingDetailId BigInt    @map("BookingDetailID")
@@ -667,6 +684,8 @@ model Fine {
   booking BookingHeader?      @relation(fields: [bookingNo], references: [bookingNo], onDelete: NoAction, onUpdate: NoAction)
   detail  BookingDetail       @relation(fields: [bookingDetailId], references: [bookingDetailId], onDelete: NoAction, onUpdate: NoAction)
   payment PaymentTransaction? @relation(fields: [paymentId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  inspections ParkingInspection[]
 
   @@index([cusId])
   @@index([bookingNo])
@@ -691,6 +710,84 @@ model SlotInspection {
 
   @@index([parkingSlotId, usageDate])
   @@map("SlotInspection")
+}
+
+// ───────────── สถานะช่องจอดตามการใช้งาน + งานตรวจหน้างาน (Data Dictionary — SA 16 พ.ย. 2569) ─────────────
+
+// สถานะปัจจุบันของการใช้ช่องหนึ่งครั้ง (ไม่เก็บช่องว่าง): 1 แถวต่อ BookingDetail ของรอบสุดท้ายที่ใช้ต่อเนื่อง
+// (แถวเดียวกับที่ค่าปรับผูก) — งานเบื้องหลังสร้างเป็น OCCUPIED ตอนเริ่มใช้ แล้วเปลี่ยนเป็น OVERTIME ตอนถึงเวลาแจ้งผู้ตรวจ
+model ParkingSlotStatusTrans {
+  slotStatusTransId   BigInt   @id @default(autoincrement()) @map("SlotStatusTransID")
+  parkingSlotId       BigInt   @map("ParkingSlotID")
+  roundId             BigInt   @map("RoundID")
+  bookingDetailId     BigInt   @unique @map("BookingDetailID")
+  slotStatusId        BigInt   @map("SlotStatusID")
+  statusStartDateTime DateTime @map("StatusStartDateTime") @db.DateTime
+  remark              String?  @map("Remark") @db.NVarChar(500)
+  createdBy           String   @map("CreatedBy") @db.NVarChar(30) // SYSTEM = งานเบื้องหลัง (ไม่ใช่พนักงานใน vwEmployee_List จึงไม่มี FK)
+  createdDate         DateTime @default(now()) @map("CreatedDate") @db.DateTime
+
+  slot        ParkingSlot                     @relation(fields: [parkingSlotId], references: [parkingSlotId], onDelete: NoAction, onUpdate: NoAction)
+  round       BookingRound                    @relation(fields: [roundId], references: [roundId], onDelete: NoAction, onUpdate: NoAction)
+  detail      BookingDetail                   @relation(fields: [bookingDetailId], references: [bookingDetailId], onDelete: NoAction, onUpdate: NoAction)
+  status      ParkingSlotStatus               @relation(fields: [slotStatusId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  history     ParkingSlotStatusTransHistory[]
+  inspections ParkingInspection[]
+
+  @@index([parkingSlotId])
+  @@index([slotStatusId])
+  @@map("ParkingSlotStatusTrans")
+}
+
+// ประวัติการเปลี่ยนสถานะ: 1 แถวต่อการเปลี่ยน 1 ครั้ง (สถานะเดิม → สถานะใหม่ พร้อมช่วงเวลาของสถานะเดิม)
+model ParkingSlotStatusTransHistory {
+  id                  BigInt   @id @default(autoincrement()) @map("ID")
+  slotStatusTransId   BigInt   @map("SlotStatusTransID")
+  parkingSlotId       BigInt   @map("ParkingSlotID")
+  roundId             BigInt   @map("RoundID")
+  bookingDetailId     BigInt   @map("BookingDetailID")
+  oldSlotStatusId     BigInt   @map("OldSlotStatusID")
+  newSlotStatusId     BigInt   @map("NewSlotStatusID")
+  statusStartDateTime DateTime @map("StatusStartDateTime") @db.DateTime
+  statusEndDateTime   DateTime @map("StatusEndDateTime") @db.DateTime
+  remark              String?  @map("Remark") @db.NVarChar(500)
+  createdBy           String   @map("CreatedBy") @db.NVarChar(30)
+  createdDate         DateTime @default(now()) @map("CreatedDate") @db.DateTime
+
+  trans     ParkingSlotStatusTrans @relation(fields: [slotStatusTransId], references: [slotStatusTransId], onDelete: NoAction, onUpdate: NoAction)
+  slot      ParkingSlot            @relation(fields: [parkingSlotId], references: [parkingSlotId], onDelete: NoAction, onUpdate: NoAction)
+  round     BookingRound           @relation(fields: [roundId], references: [roundId], onDelete: NoAction, onUpdate: NoAction)
+  detail    BookingDetail          @relation(fields: [bookingDetailId], references: [bookingDetailId], onDelete: NoAction, onUpdate: NoAction)
+  oldStatus ParkingSlotStatus      @relation("StatusHistoryOld", fields: [oldSlotStatusId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+  newStatus ParkingSlotStatus      @relation("StatusHistoryNew", fields: [newSlotStatusId], references: [id], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([slotStatusTransId])
+  @@map("ParkingSlotStatusTransHistory")
+}
+
+// งานตรวจหน้างาน: ระบบสร้าง (SYSTEM, WAITING) ตอนช่องหมดเวลาถึงเวลาแจ้งผู้ตรวจ — 1 งานต่อ 1 รายการสถานะ
+// ผล: AVAILABLE = รถออก ช่องว่าง | OCCUPIED = รถออก ช่องไม่ว่าง | OVERTIME = จอดเกินเวลาจริง
+// ดำเนินการ: NO_ACTION | WARNING (ต้องมีหมายเหตุ) | FINE (มี FineNo)
+model ParkingInspection {
+  id                   BigInt    @id @default(autoincrement()) @map("ID")
+  slotStatusTransId    BigInt    @unique @map("SlotStatusTransID")
+  notificationDateTime DateTime  @map("NotificationDateTime") @db.DateTime
+  inspectionResult     String?   @map("InspectionResult") @db.VarChar(20)
+  inspectionAction     String?   @map("InspectionAction") @db.VarChar(20)
+  inspectedDateTime    DateTime? @map("InspectedDateTime") @db.DateTime
+  fineNo               String?   @map("FineNo") @db.VarChar(13)
+  remark               String?   @map("Remark") @db.NVarChar(500)
+  createdBy            String    @map("CreatedBy") @db.NVarChar(30)
+  createdDate          DateTime  @default(now()) @map("CreatedDate") @db.DateTime
+  inspectionStatus     String    @default("WAITING") @map("InspectionStatus") @db.VarChar(20) // WAITING | COMPLETED
+  updateBy             String?   @map("UpdateBy") @db.NVarChar(30)
+  updateDate           DateTime? @map("UpdateDate") @db.DateTime
+
+  trans ParkingSlotStatusTrans @relation(fields: [slotStatusTransId], references: [slotStatusTransId], onDelete: NoAction, onUpdate: NoAction)
+  fine  Fine?                  @relation(fields: [fineNo], references: [fineNo], onDelete: NoAction, onUpdate: NoAction)
+
+  @@index([inspectionStatus])
+  @@map("ParkingInspection")
 }
 
 // ───────────── [เรา] แจ้งเตือนที่ส่งแล้ว / ตั้งค่า / ประวัติการใช้งาน ─────────────

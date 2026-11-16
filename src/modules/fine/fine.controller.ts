@@ -14,11 +14,12 @@ import { CurrentUser, RequirePermission } from '../auth/auth.decorators.js';
 import type { AuthUser } from '../auth/auth.types.js';
 import {
   CreateFineDto,
+  FineFilterQueryDto,
   FineTargetDto,
   ListFinesQueryDto,
 } from './dto/create-fine.dto.js';
 import type { SlotsFine } from './domain/fine-amount.js';
-import { FineService, type FineView } from './fine.service.js';
+import { FineService, type FineCounts, type FineView } from './fine.service.js';
 import { PublishesSlots } from '../events/publishes-slots.js';
 
 @ApiTags('fine')
@@ -64,6 +65,18 @@ export class FineController {
     @Query() query: ListFinesQueryDto,
   ): Promise<FineView[]> {
     return this.fineService.list(user, query);
+  }
+
+  // ต้องอยู่ก่อน :id ไม่เช่นนั้น "count" จะถูกอ่านเป็น id
+  @Get('count')
+  @ApiOperation({
+    summary: 'จำนวนค่าปรับที่ตรงตัวกรอง แยกชำระแล้ว/ค้างชำระ (ไม่ตัดหน้า)',
+  })
+  count(
+    @CurrentUser() user: AuthUser,
+    @Query() query: FineFilterQueryDto,
+  ): Promise<FineCounts> {
+    return this.fineService.count(user, query);
   }
 
   @Get(':id')

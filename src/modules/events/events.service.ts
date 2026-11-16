@@ -2,7 +2,7 @@ import { Injectable, type MessageEvent } from '@nestjs/common';
 import { filter, interval, map, merge, Subject, type Observable } from 'rxjs';
 
 // ชนิดเหตุการณ์ที่ส่งให้หน้าเว็บผ่าน SSE — หน้าเว็บได้รับแล้วโหลดข้อมูลใหม่เอง (เหตุการณ์ไม่มีข้อมูลธุรกิจ)
-export type ServerEventType = 'slots' | 'payment' | 'notification';
+export type ServerEventType = 'slots' | 'payment' | 'notification' | 'config';
 
 type ServerEvent = {
   type: ServerEventType;
@@ -23,6 +23,11 @@ export class EventsService {
   // สถานะช่องจอดเปลี่ยน: จอง, QR หมดอายุ, ยกเลิก, ตรวจสอบ, จัดการผัง, ขึ้นรอบใหม่
   slotsChanged(): void {
     this.events.next({ type: 'slots', userIds: null, data: {} });
+  }
+
+  // ราคา ตารางรอบ หรือค่าตั้งระบบเปลี่ยน: หน้าจองที่เปิดค้างโหลดราคาและรอบใหม่ (ไม่เห็นยอดเก่าแล้วยอดเปลี่ยนตอนกดยืนยัน)
+  configChanged(): void {
+    this.events.next({ type: 'config', userIds: null, data: {} });
   }
 
   // ชำระสำเร็จ: ส่งให้เจ้าของรายการและผู้ทำรายการ (หน้า QR เปลี่ยนเป็นตั๋ว/ใบเสร็จทันที)

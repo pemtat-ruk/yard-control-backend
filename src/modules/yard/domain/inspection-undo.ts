@@ -11,7 +11,11 @@ export function checkInspectionUndo(
   actor: string,
   now: Date,
 ): InspectionUndoError | null {
-  if (inspection.result !== 'VACATED' || inspection.inspectedBy !== actor) {
+  // เลิกทำได้ทุกผล (รถออก, รถออกแต่มีรถอื่นจอด, แจ้งเตือน) — ค่าปรับยกเลิกผ่านทางนี้ไม่ได้ (เป็นเอกสารแยก)
+  if (
+    inspection.result === 'STILL_PARKED' ||
+    inspection.inspectedBy !== actor
+  ) {
     return 'INSPECTION_UNDO_NOT_ALLOWED';
   }
   const age = now.getTime() - inspection.createdDate.getTime();

@@ -8,6 +8,7 @@ import {
   Post,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { PublishesConfig } from '../events/publishes-config.js';
 import { CurrentUser, RequirePermission } from '../auth/auth.decorators.js';
 import type { AuthUser } from '../auth/auth.types.js';
 import { CreateRoundConfigDto } from './dto/create-round-config.dto.js';
@@ -28,6 +29,7 @@ export class RoundsController {
     return this.roundsService.listWithEarliest();
   }
 
+  @PublishesConfig()
   @Post()
   @ApiOperation({
     summary: 'ตั้งตารางรอบใหม่ มีผลตั้งแต่วันที่ (หลังช่วงจองล่วงหน้า)',
@@ -39,6 +41,7 @@ export class RoundsController {
     return this.roundsService.create(user, dto);
   }
 
+  @PublishesConfig()
   @Delete(':id')
   @ApiOperation({ summary: 'ยกเลิกตารางรอบที่ยังไม่เปิดให้จอง' })
   remove(
