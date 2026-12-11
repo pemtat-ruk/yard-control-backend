@@ -1,5 +1,6 @@
 // ข้อ 2 ฟังก์ชันนำข้อมูลจองช่องจอด (ลูกค้าประจำ): ไฟล์ CSV แถวแรกเป็นหัวคอลัมน์
 // หาคอลัมน์จากชื่อ (ไทยหรืออังกฤษ ลำดับใดก็ได้) — แบบฟอร์มใช้หัวภาษาไทยให้ฝ่ายบริการลูกค้ากรอกง่าย
+import { slotLabel } from '../../yard/domain/slot-label.js';
 export const IMPORT_COLUMNS = [
   'phone',
   'labor_card_no',
@@ -7,6 +8,7 @@ export const IMPORT_COLUMNS = [
   'end_date',
   'start_time',
   'rounds',
+  'lot',
   'slots',
   'skip_dates',
 ] as const;
@@ -20,6 +22,7 @@ export const COLUMN_ALIASES: Record<ImportColumn, string[]> = {
   end_date: ['end_date', 'วันสิ้นสุด'],
   start_time: ['start_time', 'เวลาเริ่ม'],
   rounds: ['rounds', 'จำนวนรอบ'],
+  lot: ['lot', 'ลานจอด'],
   slots: ['slots', 'ช่องจอด'],
   skip_dates: ['skip_dates', 'วันที่เว้น'],
 };
@@ -31,6 +34,7 @@ const REQUIRED_COLUMNS: ImportColumn[] = [
   'end_date',
   'start_time',
   'rounds',
+  'lot',
   'slots',
 ];
 
@@ -47,12 +51,19 @@ export type ImportRowError =
   | 'IMPORT_DATE_INVALID'
   | 'IMPORT_TIME_INVALID'
   | 'IMPORT_ROUNDS_INVALID'
-  | 'IMPORT_SLOTS_MISSING';
+  | 'IMPORT_SLOTS_MISSING'
+  | 'IMPORT_LOT_MISSING'
+  // เฉพาะแบบฟอร์มของ SA (import-template.ts)
+  | 'IMPORT_CUSTOMER_INCOMPLETE'
+  | 'IMPORT_TYPE_INVALID'
+  | 'IMPORT_SLOT_TAKEN_IN_FILE';
 
 export type ImportRow = {
   line: number; // เลขบรรทัดในไฟล์ (นับหัวคอลัมน์เป็นบรรทัด 1) ให้ผู้ใช้หาแถวที่ผิดเจอ
   phone: string;
   laborCardNo: string;
+  // แบบฟอร์มของ SA แยกไฟล์ตามประเภท; แบบเดิมมีเลขบัตร = แรงงาน
+  userType: 'GREEN_SHIRT' | 'BUYER';
   startDate: string;
   endDate: string;
   // เวลาเริ่ม "HH:MM" — service แปลงเป็นเลขรอบตามตารางรอบของวันเริ่ม
@@ -61,9 +72,19 @@ export type ImportRow = {
   slotCodes: string[];
   skipDates: string[];
   errors: ImportRowError[];
+  // เฉพาะแบบฟอร์มของ SA: ทุกแถวที่รวมเป็นใบจองนี้, เวลาสิ้นสุดของรอบ และหมายเหตุรายวัน
+  lines?: number[];
+  endTime?: string;
+  remarks?: Record<string, string>;
+  // ชื่อที่เลือกในแบบฟอร์ม (ไม่ซ้ำ ไม่รวมแถวที่ว่าง) — ใช้ตรวจว่าเป็นเจ้าของเบอร์/บัตรจริง
+  names?: string[];
+  // ทั้งชุดรวมใบที่แยกเพราะตารางรอบเปลี่ยน (seriesDates) — กติกาจองระยะยาวและจองล่วงหน้านับจากทั้งชุด
+  series?: { startDate: string; days: number };
 };
 
 export type ImportFileError = 'IMPORT_HEADER_INVALID' | 'IMPORT_TOO_MANY_ROWS';
+export type ImportParseResult =
+  { ok: true; rows: ImportRow[] } | { ok: false; error: ImportFileError };
 
 // วันที่จากไฟล์ → "YYYY-MM-DD" หรือ null
 // รับ 2026-11-01, 2026-11-01 00:00:00, 1/11/2026, 01-11-2569 (วัน/เดือน/ปี; ปี พ.ศ. แปลงเป็น ค.ศ.)
@@ -152,7 +173,7 @@ function splitList(value: string): string[] {
 const TIME_PATTERN = /^\d{2}:\d{2}$/;
 
 // Excel บางภาษาบันทึก CSV คั่นด้วย ; — ดูจากแถวหัวคอลัมน์
-function detectDelimiter(text: string): string {
+export function detectDelimiter(text: string): string {
   const firstLine = text.split(/\r?\n/, 1)[0] ?? '';
   return (firstLine.match(/;/g)?.length ?? 0) >
     (firstLine.match(/,/g)?.length ?? 0)
@@ -161,9 +182,7 @@ function detectDelimiter(text: string): string {
 }
 
 // แปลงไฟล์เป็นแถวการจอง พร้อมข้อผิดพลาดของรูปแบบข้อมูลรายแถว (กติกาการจองตรวจต่อที่ service)
-export function parseImportFile(
-  text: string,
-): { ok: true; rows: ImportRow[] } | { ok: false; error: ImportFileError } {
+export function parseImportFile(text: string): ImportParseResult {
   const [header, ...body] = parseCsv(text, detectDelimiter(text));
   const names = header?.map((name) => name.trim().toLowerCase()) ?? [];
   const indexOf = Object.fromEntries(
@@ -191,13 +210,21 @@ export function parseImportFile(
     const skipDates = splitList(value('skip_dates')).map(normalizeDate);
     const startTime = normalizeTime(value('start_time'));
     const roundCount = Number(value('rounds'));
-    const slotCodes = splitList(value('slots').toUpperCase());
+    // ลานจอด (ชื่อลาน) หนึ่งลานต่อแถว + รหัสช่องในลานนั้น → ป้ายเต็ม "อาคารจอด 5 · 12"
+    const lot = value('lot');
+    // ไม่ระบุลาน = แสดงแค่เลขช่อง (แถวนี้ไม่ผ่านอยู่แล้ว: IMPORT_LOT_MISSING)
+    const slotCodes = splitList(value('slots').toUpperCase()).map((code) =>
+      lot === '' ? code : slotLabel(lot, code),
+    );
     const phone = normalizePhone(value('phone'));
     const laborCardNo = value('labor_card_no').toUpperCase();
 
     const errors: ImportRowError[] = [];
     if (phone === '' && laborCardNo === '') {
       errors.push('IMPORT_CUSTOMER_MISSING');
+    } else if (phone === '') {
+      // ตรวจกับ CRM ต้องใช้เบอร์เสมอ (แรงงานใช้คู่กับเลขบัตร)
+      errors.push('IMPORT_CUSTOMER_INCOMPLETE');
     }
     if ([startDate, endDate, ...skipDates].some((date) => date === null)) {
       errors.push('IMPORT_DATE_INVALID');
@@ -206,12 +233,14 @@ export function parseImportFile(
     if (!Number.isInteger(roundCount) || roundCount < 1) {
       errors.push('IMPORT_ROUNDS_INVALID');
     }
+    if (lot === '') errors.push('IMPORT_LOT_MISSING');
     if (slotCodes.length === 0) errors.push('IMPORT_SLOTS_MISSING');
 
     return {
       line,
       phone,
       laborCardNo,
+      userType: laborCardNo === '' ? 'BUYER' : 'GREEN_SHIRT',
       startDate: startDate ?? value('start_date'),
       endDate: endDate ?? value('end_date'),
       startTime,

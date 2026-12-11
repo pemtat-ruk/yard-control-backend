@@ -5,7 +5,7 @@ const DEFAULTS: Settings = {
   qrTtlMinutes: 15,
   finePaymentDays: 7,
   notifyBeforeMinutes: 15,
-  fineMultiplier: 2,
+  fineRatePerRound: 200,
 };
 
 describe('system settings', () => {
@@ -15,20 +15,20 @@ describe('system settings', () => {
 
   it('applies saved values over the defaults', () => {
     const merged = mergeSettings(DEFAULTS, [
-      { key: 'transactionPrefix', value: 'YARD' },
       { key: 'qrTtlMinutes', value: '10' },
+      { key: 'fineRatePerRound', value: '250' },
     ]);
     expect(merged).toEqual({
       ...DEFAULTS,
-      transactionPrefix: 'YARD',
       qrTtlMinutes: 10,
+      fineRatePerRound: 250,
     });
   });
 
-  it('ignores unknown keys and values outside the allowed range', () => {
+  it('ignores unknown keys, the server-set prefix and values outside the allowed range', () => {
     const merged = mergeSettings(DEFAULTS, [
       { key: 'unknown', value: 'x' },
-      { key: 'transactionPrefix', value: 'ycs-01' },
+      { key: 'transactionPrefix', value: 'YARD' },
       { key: 'qrTtlMinutes', value: '0' },
       { key: 'finePaymentDays', value: '2.5' },
     ]);

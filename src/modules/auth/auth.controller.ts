@@ -4,25 +4,22 @@ import {
   Get,
   HttpCode,
   HttpStatus,
+  Param,
   Post,
+  Req,
   Res,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
-import { Throttle } from '@nestjs/throttler';
-import type { Response } from 'express';
+import type { Request, Response } from 'express';
+import { LimitSignIn } from '../../common/sign-in-limit.js';
 import { env } from '../../config/env.js';
 import { CurrentUser, Public, RequirePermission } from './auth.decorators.js';
-import {
-  AuthService,
-  SESSION_COOKIE,
-  type VerifiedCustomer,
-} from './auth.service.js';
+import { AuthService, type VerifiedCustomer } from './auth.service.js';
 import type { AuthUser } from './auth.types.js';
 import { LoginDto, RegisterDto, VerifyCustomerDto } from './dto/auth.dto.js';
+import { readSessionToken, SESSION_COOKIE } from './session-cookie.js';
 
 const MS_PER_HOUR = 60 * 60 * 1000;
-// เพดานต่ำกว่า endpoint ทั่วไป กันการเดารหัสผ่านและการไล่เบอร์โทร
-const AUTH_THROTTLE = { default: { limit: 10, ttl: 60_000 } };
 
 // httpOnly: JavaScript ในหน้าเว็บอ่าน session ไม่ได้; sameSite lax: เว็บอื่นส่งคำขอแก้ข้อมูลแทนผู้ใช้ไม่ได้
 const COOKIE_OPTIONS = {
@@ -38,7 +35,7 @@ export class AuthController {
   constructor(private readonly authService: AuthService) {}
 
   @Public()
-  @Throttle(AUTH_THROTTLE)
+  @LimitSignIn()
   @Post('login')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'เข้าสู่ระบบ และรับ session cookie' })
@@ -55,7 +52,7 @@ export class AuthController {
   }
 
   @Public()
-  @Throttle(AUTH_THROTTLE)
+  @LimitSignIn()
   @Post('register')
   @HttpCode(HttpStatus.NO_CONTENT)
   @ApiOperation({ summary: 'ลงทะเบียนเปิดสิทธิ์ (ต้องมีข้อมูลใน CRM)' })
@@ -66,14 +63,19 @@ export class AuthController {
   @Public()
   @Post('logout')
   @HttpCode(HttpStatus.NO_CONTENT)
-  @ApiOperation({ summary: 'ออกจากระบบ' })
-  logout(@Res({ passthrough: true }) response: Response): void {
+  @ApiOperation({ summary: 'ออกจากระบบ (session นี้ใช้ต่อไม่ได้อีก)' })
+  async logout(
+    @Req() request: Request,
+    @Res({ passthrough: true }) response: Response,
+  ): Promise<void> {
+    // ลบ cookie ก่อน: บันทึกไม่สำเร็จ เบราว์เซอร์นี้ก็ยังออกจากระบบ
     response.clearCookie(SESSION_COOKIE, COOKIE_OPTIONS);
+    await this.authService.logout(readSessionToken(request));
   }
 
   // เพดานเดียวกับ login: ใช้ไล่เบอร์โทรใน CRM ได้ถ้าไม่จำกัด
   @RequirePermission('BOOKING_CREATE_ON_BEHALF')
-  @Throttle(AUTH_THROTTLE)
+  @LimitSignIn()
   @Post('customers/verify')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -85,6 +87,20 @@ export class AuthController {
     @Body() dto: VerifyCustomerDto,
   ): Promise<VerifiedCustomer> {
     return this.authService.verifyCustomer(user, dto);
+  }
+
+  @RequirePermission('BOOKING_CREATE_ON_BEHALF')
+  @Post('customers/:id/verify')
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary:
+      'ตรวจผู้ขอใช้บริการที่เลือกจากรายชื่อเดิมกับ CRM อีกครั้งก่อนจองแทน',
+  })
+  verifyKnownCustomer(
+    @CurrentUser() user: AuthUser,
+    @Param('id') id: string,
+  ): Promise<VerifiedCustomer> {
+    return this.authService.verifyKnownCustomer(user, id);
   }
 
   @Get('me')

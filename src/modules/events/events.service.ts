@@ -45,6 +45,14 @@ export class EventsService {
     });
   }
 
+  // ผู้รับแจ้งเตือนใหม่ — ตัวส่งแจ้งเตือนถึงเครื่อง (Web Push) ฟังที่นี่ ผู้สร้างแจ้งเตือนไม่ต้องรู้จักมัน
+  notificationRecipients(): Observable<string[]> {
+    return this.events.pipe(
+      filter((event) => event.type === 'notification' && event.userIds !== null),
+      map((event) => event.userIds ?? []),
+    );
+  }
+
   streamFor(userId: string): Observable<MessageEvent> {
     return merge(
       this.events.pipe(

@@ -1,5 +1,4 @@
-import { HttpStatus, Injectable } from '@nestjs/common';
-import { ApiException } from '../../common/api-exception.js';
+import { Injectable } from '@nestjs/common';
 import { todayInBangkok } from '../../common/service-date.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import {
@@ -28,11 +27,7 @@ import {
 import { paymentState, type PaymentState } from './domain/payment-state.js';
 import type { BookingReportQueryDto } from './dto/booking-report-query.dto.js';
 import type { PaymentReportQueryDto } from './dto/payment-report-query.dto.js';
-
-const MAX_RANGE_DAYS = 366;
-const MS_PER_DAY = 24 * 60 * 60 * 1000;
-// รายงานแสดงรายการได้ไม่เกินเท่านี้ต่อครั้ง เกินแล้วให้ผู้ใช้ย่อช่วงเวลา
-const REPORT_ROW_LIMIT = 1000;
+import { assertRange, REPORT_ROW_LIMIT } from './report-range.js';
 
 export type PaymentReportRow = {
   date: string; // วันที่ชำระตามเวลาไทย
@@ -126,20 +121,6 @@ function sourceOf(booking: ReportBooking): BookingSource {
     : 'CUSTOMER_SERVICE';
 }
 
-function assertRange(fromIso: string, toIso: string): { from: Date; to: Date } {
-  const from = new Date(fromIso);
-  const to = new Date(toIso);
-  const rangeMs = to.getTime() - from.getTime();
-  if (rangeMs < 0 || rangeMs > MAX_RANGE_DAYS * MS_PER_DAY) {
-    throw new ApiException(
-      HttpStatus.UNPROCESSABLE_ENTITY,
-      'REPORT_RANGE_INVALID',
-      `Range must be between 0 and ${MAX_RANGE_DAYS} days`,
-    );
-  }
-  return { from, to };
-}
-
 function toRow(
   booking: ReportBooking,
   now: Date,
@@ -214,7 +195,7 @@ export class ReportService {
     const { from, to } = assertRange(query.from, query.to);
     const payments = await this.prisma.paymentTransaction.findMany({
       where: { status: 'PAID', paidAt: { gte: from, lte: to } },
-      select: { paidAt: true, purpose: true, amount: true, bookingNo: true },
+      select: { paidAt: true, purpose: true, amount: true, transId: true },
       orderBy: { paidAt: 'asc' },
     });
 
@@ -232,7 +213,7 @@ export class ReportService {
         row.fineAmount += Number(payment.amount);
       } else {
         row.serviceAmount += Number(payment.amount);
-        if (payment.bookingNo !== null) row.ids.add(payment.bookingNo);
+        row.ids.add(payment.transId);
       }
       row.bookings = row.ids.size;
       byDate.set(date, row);
@@ -264,63 +245,43 @@ export class ReportService {
     const customer = { select: { firstName: true, lastName: true } } as const;
     const payments = await this.prisma.paymentTransaction.findMany({
       where: { status: 'PAID', paidAt: { gte: from, lte: to } },
-      select: {
-        paidAt: true,
-        purpose: true,
-        amount: true,
-        bookingNo: true,
-        booking: { select: { customer } },
-        fine: {
-          select: {
-            id: true,
-            fineNo: true,
-            cusId: true,
-            booking: { select: { customer } },
-          },
-        },
-      },
+      select: { paidAt: true, purpose: true, amount: true, transId: true },
       orderBy: { paidAt: 'desc' },
       take: REPORT_ROW_LIMIT + 1,
     });
-    // ค่าปรับที่ไม่ผูกการจอง: หาชื่อจากรหัสลูกค้าครั้งเดียว
-    const fineCusIds = [
-      ...new Set(
-        payments.flatMap((payment) =>
-          payment.fine && !payment.fine.booking && payment.fine.cusId
-            ? [payment.fine.cusId]
-            : [],
-        ),
-      ),
-    ];
-    const customers =
-      fineCusIds.length === 0
-        ? []
-        : await this.prisma.cRMCustomer.findMany({
-            where: { cusId: { in: fineCusIds } },
-            select: { cusId: true, firstName: true, lastName: true },
-          });
-    const nameOf = new Map(
-      customers.map((row) => [row.cusId, customerName(row)]),
-    );
-
-    const items = payments
-      .slice(0, REPORT_ROW_LIMIT)
-      .map((payment): PaymentItem => {
-        const isFine = payment.purpose === 'FINE';
-        const owner = isFine
-          ? payment.fine?.booking?.customer
-          : payment.booking?.customer;
-        return {
-          paidAt: (payment.paidAt ?? from).toISOString(),
-          purpose: isFine ? 'FINE' : 'BOOKING',
-          ref: isFine ? (payment.fine?.fineNo ?? null) : payment.bookingNo,
-          fineId: isFine ? (payment.fine?.id ?? null) : null,
-          customerName: owner
-            ? customerName(owner)
-            : (nameOf.get(payment.fine?.cusId ?? '') ?? null),
-          amount: Number(payment.amount),
-        };
-      });
+    const shown = payments.slice(0, REPORT_ROW_LIMIT);
+    // TransID ไม่มี FK — ค้นใบจอง/ค่าปรับของทั้งหน้าในคำสั่งเดียวต่อตาราง
+    const refsOf = (purpose: string) =>
+      shown
+        .filter((payment) => payment.purpose === purpose)
+        .map((payment) => payment.transId);
+    const [bookings, fines] = await Promise.all([
+      this.prisma.bookingHeader.findMany({
+        where: { bookingNo: { in: refsOf('BOOKING') } },
+        select: { bookingNo: true, customer },
+      }),
+      this.prisma.fine.findMany({
+        where: { fineNo: { in: refsOf('FINE') } },
+        select: { id: true, fineNo: true, booking: { select: { customer } } },
+      }),
+    ]);
+    const bookingOf = new Map(bookings.map((row) => [row.bookingNo, row]));
+    const fineOf = new Map(fines.map((row) => [row.fineNo, row]));
+    const items = shown.map((payment): PaymentItem => {
+      const isFine = payment.purpose === 'FINE';
+      const fine = isFine ? fineOf.get(payment.transId) : undefined;
+      const owner = isFine
+        ? fine?.booking?.customer
+        : bookingOf.get(payment.transId)?.customer;
+      return {
+        paidAt: (payment.paidAt ?? from).toISOString(),
+        purpose: isFine ? 'FINE' : 'BOOKING',
+        ref: payment.transId,
+        fineId: fine ? Number(fine.id) : null,
+        customerName: owner ? customerName(owner) : null,
+        amount: Number(payment.amount),
+      };
+    });
     return { items, truncated: payments.length > REPORT_ROW_LIMIT };
   }
 
@@ -351,7 +312,7 @@ export class ReportService {
           ? {
               details: {
                 some: {
-                  slot: { parking: { extra: { code: query.lot } } },
+                  slot: { parking: { parkingName: query.lot } },
                 },
               },
             }
@@ -424,7 +385,7 @@ export class ReportService {
       byLot: summarizeLots(
         bookings.map((booking, index) => ({
           lots: booking.details.map(
-            (detail) => detail.slot.parking.extra?.code ?? '',
+            (detail) => detail.slot.parking.parkingName,
           ),
           paidAmount: rows[index].paidAmount,
         })),

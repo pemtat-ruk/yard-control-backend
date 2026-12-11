@@ -1,10 +1,11 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { CRMCustomer } from '@prisma/client';
+import type { CRMCustomer, Prisma } from '@prisma/client';
 import { ApiException } from '../../common/api-exception.js';
+import { recordSystemLog } from '../../common/system-error-log.js';
 import { env } from '../../config/env.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
-import { CrmClient } from '../crm/crm.client.js';
+import { CrmClient, type CrmCustomer } from '../crm/crm.client.js';
 import type { AuthUser } from './auth.types.js';
 import {
   customerName,
@@ -15,18 +16,16 @@ import {
   splitName,
   userTypeOf,
 } from './domain/customer.js';
-import { afterFailedLogin, isLocked } from './domain/login-lockout.js';
-import {
-  CUSTOMER_PERMISSIONS,
-  isPermission,
-  type Permission,
-  type UserType,
-} from './domain/permissions.js';
+import { CUSTOMER_PERMISSIONS, type UserType } from './domain/permissions.js';
+import { isEmployeeActive } from './domain/employee-status.js';
 import { verifyPassword } from './domain/password.js';
+import { MATRIX_SELECT, permissionsOf } from './domain/role-permissions.js';
 import { departmentOfRoles } from './domain/roles.js';
+import { EndedSessions } from './ended-sessions.service.js';
 import {
   createSessionToken,
   verifySessionToken,
+  type Session,
 } from './domain/session-token.js';
 import type {
   LoginDto,
@@ -41,15 +40,6 @@ export type VerifiedCustomer = {
   phone: string | null;
   userType: UserType;
 };
-
-export const SESSION_COOKIE = 'ycs_session';
-
-// สถานะพนักงานใน vwEmployee_List ที่ถือว่าลาออก/พักงาน — [รอ] ค่าจริงจากระบบพนักงานของบริษัท
-const INACTIVE_EMP_STATUS = ['I', 'INACTIVE', 'RESIGN'];
-
-export function isEmployeeActive(empStatus: string | null): boolean {
-  return !INACTIVE_EMP_STATUS.includes((empStatus ?? '').toUpperCase());
-}
 
 export function toCustomerUser(customer: CRMCustomer): AuthUser {
   const type = userTypeOf(customer.cusType);
@@ -74,16 +64,6 @@ function invalidCredentials(): ApiException {
   );
 }
 
-// ใส่รหัสผิดติดกันหลายครั้ง: บอกเวลาที่ลองใหม่ได้ (details[0] เป็นเวลา ISO ให้หน้าเว็บแสดง)
-function accountLocked(until: Date | null): ApiException {
-  return new ApiException(
-    HttpStatus.LOCKED,
-    'AUTH_ACCOUNT_LOCKED',
-    'Too many wrong passwords; try again later',
-    until ? [until.toISOString()] : undefined,
-  );
-}
-
 function laborCardRequired(): ApiException {
   return new ApiException(
     HttpStatus.BAD_REQUEST,
@@ -101,6 +81,22 @@ function notInCrm(): ApiException {
   );
 }
 
+function lineNotRegistered(): ApiException {
+  return new ApiException(
+    HttpStatus.UNPROCESSABLE_ENTITY,
+    'LINE_NOT_REGISTERED',
+    'No registered buyer is linked to this LINE account',
+  );
+}
+
+function customerInactive(): ApiException {
+  return new ApiException(
+    HttpStatus.UNPROCESSABLE_ENTITY,
+    'CUSTOMER_INACTIVE',
+    'This customer account is disabled',
+  );
+}
+
 function typeMismatch(): ApiException {
   return new ApiException(
     HttpStatus.CONFLICT,
@@ -115,6 +111,7 @@ export class AuthService {
     private readonly prisma: PrismaService,
     private readonly crm: CrmClient,
     private readonly audit: AuditService,
+    private readonly endedSessions: EndedSessions,
   ) {}
 
   async login(dto: LoginDto): Promise<{ user: AuthUser; token: string }> {
@@ -123,12 +120,39 @@ export class AuthService {
         ? await this.loginEmployee(dto)
         : await this.loginCustomer(dto);
     if (!user) throw invalidCredentials();
+    return this.startSession(user);
+  }
 
+  // เข้าสู่ระบบด้วย LINE (ผู้ซื้อเท่านั้น): LINE userId ที่ LINE ยืนยันแล้ว → ผู้ซื้อที่ผูก LINE นี้ใน CRM
+  // แล้วเพิ่ม/อัปเดต CRMCustomer ด้วยเบอร์จาก CRM เหมือนเข้าด้วยเบอร์ — ไม่ต้องเพิ่มตาราง
+  async loginWithLine(
+    lineUserId: string,
+  ): Promise<{ user: AuthUser; token: string }> {
+    const found = await this.crm.findBuyerByLineUserId(lineUserId);
+    if (!found?.customer.registered) throw lineNotRegistered();
+    const customer = await this.saveCrmCustomer(
+      found.customer,
+      'BUYER',
+      found.phone,
+      undefined,
+      null,
+    );
+    // null = เบอร์นี้เปิดสิทธิ์ไว้เป็นแรงงาน — ไม่สลับประเภทให้เอง
+    if (!customer) throw lineNotRegistered();
+    if (!customer.isActive) throw customerInactive();
+    return this.startSession(toCustomerUser(customer), { method: 'LINE' });
+  }
+
+  private async startSession(
+    user: AuthUser,
+    detail?: Record<string, string>,
+  ): Promise<{ user: AuthUser; token: string }> {
     await this.audit.record({
       actor: user.id,
       action: 'LOGIN',
       entity: 'user',
       entityId: user.id,
+      ...(detail ? { detail } : {}),
     });
     const subject = formatSubject({
       kind: user.type === 'EMPLOYEE' ? 'EMPLOYEE' : 'CUSTOMER',
@@ -144,7 +168,7 @@ export class AuthService {
   }
 
   // พนักงาน: ข้อมูลจาก vwEmployee_List ของบริษัท สิทธิ์จาก Accounts_Roles
-  // [รอ] รูปแบบ Password ใน view จริง — ตอนนี้ตรวจแบบ hash ของ YCS (ใช้กับ view จำลองบนเครื่อง dev)
+  // Password ใน view จริงเป็นข้อความธรรมดา (domain/password.ts รองรับทั้งแบบนี้และ hash ของ view จำลอง)
   private async loginEmployee(dto: LoginDto): Promise<AuthUser | null> {
     if (!dto.employeeCode || !dto.password) return null;
     const empCode = dto.employeeCode.trim().toUpperCase();
@@ -153,39 +177,18 @@ export class AuthService {
     });
     if (!employee) return null;
 
-    const now = new Date();
-    const attempt = await this.prisma.loginAttempt.findUnique({
-      where: { loginKey: empCode },
-    });
-    const state = {
-      failedLogins: attempt?.failedLogins ?? 0,
-      lockedUntil: attempt?.lockedUntil ?? null,
-    };
-    if (isLocked(state, now)) throw accountLocked(state.lockedUntil);
-
+    // ใส่รหัสผ่านผิด: บันทึกลง SystemErrorLog ให้ตรวจย้อนหลังได้ (ไม่ล็อกบัญชี — การเดาถี่ๆ ถูกจำกัดที่ controller ต่อบัญชี)
     if (!verifyPassword(dto.password, employee.password)) {
-      const next = afterFailedLogin(state, now);
-      await this.prisma.loginAttempt.upsert({
-        where: { loginKey: empCode },
-        create: { loginKey: empCode, ...next },
-        update: next,
+      await recordSystemLog(this.prisma, {
+        level: 'WARNING',
+        module: 'Auth',
+        functionName: 'login',
+        code: 'LOGIN_FAILED',
+        message: 'Wrong password',
+        referenceType: 'LOGIN',
+        referenceId: empCode,
       });
-      if (next.lockedUntil) {
-        await this.audit.record({
-          actor: empCode,
-          action: 'ACCOUNT_LOCKED',
-          entity: 'user',
-          entityId: empCode,
-        });
-        throw accountLocked(next.lockedUntil);
-      }
       return null;
-    }
-    if (attempt && (attempt.failedLogins > 0 || attempt.lockedUntil)) {
-      await this.prisma.loginAttempt.update({
-        where: { loginKey: empCode },
-        data: { failedLogins: 0, lockedUntil: null },
-      });
     }
     return this.loadEmployee(empCode);
   }
@@ -199,10 +202,8 @@ export class AuthService {
         include: {
           role: {
             include: {
-              permissions: {
-                where: { action: { isActive: true } },
-                include: { action: true },
-              },
+              // Permission_Actions ไม่มี Is_Active ตาม DDL ของ SA — ทุกสิทธิ์ใน matrix ใช้ได้
+              permissions: { select: MATRIX_SELECT },
             },
           },
         },
@@ -211,17 +212,12 @@ export class AuthService {
     if (!employee || !isEmployeeActive(employee.empStatus)) return null;
     if (accounts.length === 0) return null;
 
-    const permissions = new Set<Permission>();
-    for (const account of accounts) {
-      for (const item of account.role.permissions) {
-        if (isPermission(item.action.actionCode)) {
-          permissions.add(item.action.actionCode);
-        }
-      }
-    }
+    const permissions = permissionsOf(
+      accounts.flatMap((account) => account.role.permissions),
+    );
     return {
       id: employee.empCode,
-      name: employee.empName,
+      name: employee.empName.trim(), // view จริงเป็น char เติมช่องว่างท้าย
       type: 'EMPLOYEE',
       department: departmentOfRoles(
         accounts.map((account) => account.role.roleName),
@@ -229,7 +225,7 @@ export class AuthService {
       phone: null,
       laborCardNo: null,
       employeeCode: employee.empCode,
-      permissions: [...permissions],
+      permissions,
     };
   }
 
@@ -259,58 +255,144 @@ export class AuthService {
     laborCardNo: string | undefined,
     actor: string | null,
   ): Promise<CRMCustomer | null> {
-    const crmCustomer = await this.crm.findCustomer({ phone, laborCardNo });
-    if (!crmCustomer) throw notInCrm();
-    const cusType = cusTypeOf(userType);
-    const name = splitName(crmCustomer.fullName);
+    const crmCustomer = await this.findInCrm(userType, phone, laborCardNo);
+    return this.saveCrmCustomer(
+      crmCustomer,
+      userType,
+      phone,
+      laborCardNo,
+      actor,
+    );
+  }
 
-    const existing = await this.prisma.cRMCustomer.findUnique({
+  // เพิ่มหรืออัปเดต CRMCustomer จากข้อมูล CRM ที่ตรวจแล้ว (เข้าสู่ระบบ / จองแทน / นำเข้าไฟล์)
+  // tx: บันทึกพร้อมรายการอื่น ถ้าไม่สำเร็จลูกค้าและประวัติถูกยกเลิกด้วย
+  async saveCrmCustomer(
+    crmCustomer: CrmCustomer,
+    userType: UserType,
+    phone: string,
+    laborCardNo: string | undefined,
+    actor: string | null,
+    tx?: Prisma.TransactionClient,
+  ): Promise<CRMCustomer | null> {
+    const client = tx ?? this.prisma;
+    const cusType = cusTypeOf(userType);
+    const crmName = splitName(crmCustomer.fullName);
+
+    const existing = await client.cRMCustomer.findUnique({
       where: { telephone: phone },
     });
     if (!existing) {
-      const created = await this.createCustomer({
-        cusType,
-        telephone: phone,
-        laborCode: laborCardNo ?? null,
-        ...name,
-        createdBy: actor,
-      });
-      await this.audit.record({
-        actor: actor ?? created.cusId,
-        action: 'REGISTER',
-        entity: 'customer',
-        entityId: created.cusId,
-      });
+      const created = await this.createCustomer(
+        {
+          cusType,
+          telephone: phone,
+          laborCode: laborCardNo ?? null,
+          coatNo: crmCustomer.coatNo ?? null,
+          ...crmName,
+          createdBy: actor,
+        },
+        tx,
+      );
+      await this.audit.record(
+        {
+          actor: actor ?? created.cusId,
+          action: 'REGISTER',
+          entity: 'customer',
+          entityId: created.cusId,
+        },
+        tx,
+      );
       return created;
     }
     if (existing.cusType !== cusType) return null;
 
+    // CRM ไม่มีชื่อหรือเบอร์เสื้อ = คงค่าเดิมไว้
+    const name =
+      crmName.firstName === ''
+        ? { firstName: existing.firstName, lastName: existing.lastName }
+        : crmName;
+    const coatNo = crmCustomer.coatNo ?? existing.coatNo;
     const upToDate =
       existing.firstName === name.firstName &&
       existing.lastName === name.lastName &&
-      (existing.laborCode ?? undefined) === laborCardNo;
+      (existing.laborCode ?? undefined) === laborCardNo &&
+      coatNo === existing.coatNo;
     if (upToDate) return existing;
-    return this.prisma.cRMCustomer.update({
+    return client.cRMCustomer.update({
       where: { id: existing.id },
       data: {
         ...name,
         laborCode: laborCardNo ?? null,
+        coatNo,
         updatedBy: actor ?? existing.cusId,
         updatedDate: new Date(),
       },
     });
   }
 
+  // หน้ารายชื่อผู้ขอใช้บริการ และก่อนจองแทน: ดึงข้อมูลล่าสุดจาก CRM ด้วยเบอร์/บัตรที่มีอยู่ (ไม่เปิดบัญชีที่ปิดไว้)
+  async refreshCustomer(
+    actor: string,
+    customer: CRMCustomer,
+  ): Promise<CRMCustomer> {
+    const userType = userTypeOf(customer.cusType);
+    const laborCardNo =
+      userType === 'GREEN_SHIRT'
+        ? (customer.laborCode ?? undefined)
+        : undefined;
+    if (
+      !customer.telephone ||
+      (userType === 'GREEN_SHIRT' && laborCardNo === undefined)
+    ) {
+      throw notInCrm();
+    }
+    const updated = await this.syncCustomerFromCrm(
+      userType,
+      customer.telephone,
+      laborCardNo,
+      actor,
+    );
+    if (!updated) throw typeMismatch();
+    return updated;
+  }
+
+  // ต้องพบใน CRM และลงทะเบียนแล้ว (Status 1) — แรงงานค้นด้วยบัตรแรงงาน + เบอร์, ผู้ซื้อค้นด้วยเบอร์
+  private async findInCrm(
+    userType: UserType,
+    phone: string,
+    laborCardNo: string | undefined,
+  ): Promise<CrmCustomer> {
+    const crmCustomer = await this.crm.findCustomer({
+      userType: userType === 'GREEN_SHIRT' ? 'GREEN_SHIRT' : 'BUYER',
+      phone,
+      laborCardNo,
+    });
+    if (!crmCustomer) throw notInCrm();
+    if (!crmCustomer.registered) {
+      throw new ApiException(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'CRM_NOT_REGISTERED',
+        'The customer is in CRM but has not registered yet',
+      );
+    }
+    return crmCustomer;
+  }
+
   // CusId รันต่อจากรหัสล่าสุด (C00001) — ล็อกแถวล่าสุดไว้ กันสองคำขอได้รหัสเดียวกัน
-  private createCustomer(data: {
-    cusType: string;
-    telephone: string;
-    laborCode: string | null;
-    firstName: string;
-    lastName: string | null;
-    createdBy: string | null;
-  }): Promise<CRMCustomer> {
-    return this.prisma.$transaction(async (tx) => {
+  private createCustomer(
+    data: {
+      cusType: string;
+      telephone: string;
+      laborCode: string | null;
+      coatNo: number | null;
+      firstName: string;
+      lastName: string | null;
+      createdBy: string | null;
+    },
+    client?: Prisma.TransactionClient,
+  ): Promise<CRMCustomer> {
+    const create = async (tx: Prisma.TransactionClient) => {
       const [last] = await tx.$queryRaw<{ CusId: string }[]>`
         SELECT TOP 1 CusId FROM CRMCustomer WITH (UPDLOCK, HOLDLOCK)
         ORDER BY CusId DESC`;
@@ -318,7 +400,8 @@ export class AuthService {
       return tx.cRMCustomer.create({
         data: { ...data, cusId, createdBy: data.createdBy ?? cusId },
       });
-    });
+    };
+    return client ? create(client) : this.prisma.$transaction(create);
   }
 
   // Workflow ข้อ 3 / Screen Design "จองแทน": ฝ่ายบริการลูกค้ากด "ตรวจสอบข้อมูล" ด้วยประเภทลูกค้า + บัตรแรงงาน/เบอร์โทร
@@ -339,6 +422,31 @@ export class AuthService {
     );
     // เบอร์นี้เปิดสิทธิ์ไว้เป็นผู้ใช้อีกประเภท — ให้เจ้าหน้าที่เลือกประเภทให้ถูก ไม่สลับให้เอง
     if (!customer) throw typeMismatch();
+    return this.toVerified(actor, customer);
+  }
+
+  // เลือกจากรายชื่อที่เคยใช้บริการ: ตรวจกับ CRM ด้วยเบอร์/บัตรที่บันทึกไว้ เหมือนกรอกเอง
+  async verifyKnownCustomer(
+    actor: AuthUser,
+    cusId: string,
+  ): Promise<VerifiedCustomer> {
+    const known = await this.prisma.cRMCustomer.findUnique({
+      where: { cusId },
+    });
+    if (!known) {
+      throw new ApiException(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'BOOKING_CUSTOMER_INVALID',
+        'Customer not found or not registered',
+      );
+    }
+    return this.toVerified(actor, await this.refreshCustomer(actor.id, known));
+  }
+
+  private async toVerified(
+    actor: AuthUser,
+    customer: CRMCustomer,
+  ): Promise<VerifiedCustomer> {
     if (!customer.isActive) {
       throw new ApiException(
         HttpStatus.UNPROCESSABLE_ENTITY,
@@ -367,11 +475,7 @@ export class AuthService {
     if (dto.userType === 'GREEN_SHIRT' && !laborCardNo) {
       throw laborCardRequired();
     }
-    const crmCustomer = await this.crm.findCustomer({
-      phone: dto.phone,
-      laborCardNo,
-    });
-    if (!crmCustomer) throw notInCrm();
+    await this.findInCrm(dto.userType, dto.phone, laborCardNo);
 
     const existing = await this.prisma.cRMCustomer.findUnique({
       where: { telephone: dto.phone },
@@ -390,9 +494,20 @@ export class AuthService {
     await this.syncCustomerFromCrm(dto.userType, dto.phone, laborCardNo, null);
   }
 
+  // session ที่ยังใช้ได้: ลายเซ็นถูก ยังไม่หมดอายุ และยังไม่ได้ออกจากระบบ
+  private sessionOf(token: string | undefined): Session | null {
+    const session = verifySessionToken(token, env.authSecret, new Date());
+    return session && !this.endedSessions.has(session.id) ? session : null;
+  }
+
+  async logout(token: string | undefined): Promise<void> {
+    const session = this.sessionOf(token);
+    if (session) await this.endedSessions.end(session);
+  }
+
   async findUserByToken(token: string | undefined): Promise<AuthUser | null> {
-    const text = verifySessionToken(token, env.authSecret, new Date());
-    const subject = text === null ? null : parseSubject(text);
+    const session = this.sessionOf(token);
+    const subject = session && parseSubject(session.subject);
     if (!subject) return null;
     if (subject.kind === 'EMPLOYEE') return this.loadEmployee(subject.code);
     const customer = await this.prisma.cRMCustomer.findUnique({

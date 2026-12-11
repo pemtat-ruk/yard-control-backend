@@ -13,6 +13,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { LogFailure } from '../../common/error-log.interceptor.js';
 import { CurrentUser, RequirePermission } from '../auth/auth.decorators.js';
 import type { AuthUser } from '../auth/auth.types.js';
 import {
@@ -20,6 +21,7 @@ import {
   DayBoardQueryDto,
   CreateLotDto,
   CreateSlotDto,
+  LayoutQueryDto,
   RecordInspectionDto,
   UpdateLotDto,
   UpdateLotLayoutDto,
@@ -50,7 +52,7 @@ export class YardController {
   ) {}
 
   @Get('inspections')
-  @RequirePermission('SLOT_INSPECT', 'REPORT_VIEW')
+  @RequirePermission('SLOT_INSPECT')
   @ApiOperation({
     summary: 'ประวัติงานตรวจหน้างาน (ParkingInspection) ใหม่สุดก่อน',
   })
@@ -82,7 +84,7 @@ export class YardController {
   }
 
   @Get('day-board')
-  @RequirePermission('BOOKING_CREATE_ON_BEHALF', 'SLOT_INSPECT', 'REPORT_VIEW')
+  @RequirePermission('BOOKING_SCHEDULE_VIEW')
   @ApiOperation({ summary: 'ตารางช่อง × รอบของวันเดียว: ใครใช้ช่องไหนรอบไหน' })
   dayBoard(@Query() query: DayBoardQueryDto): Promise<DayBoard> {
     return this.yardService.getDayBoard(query.date);
@@ -100,10 +102,20 @@ export class YardController {
     return this.yardService.getLive(user);
   }
 
+  @LogFailure({
+    module: 'INSPECTION',
+    functionName: 'RecordInspection',
+    code: 'INSPECTION_FAILED',
+    message: 'ระบบบันทึกผลตรวจช่องจอดไม่สำเร็จ',
+    referenceType: 'BOOKING',
+  })
   @PublishesSlots()
   @Post('inspections')
-  @RequirePermission('SLOT_INSPECT')
-  @ApiOperation({ summary: 'บันทึกผลตรวจ: รถออกแล้ว / ยังจอดอยู่' })
+  @RequirePermission('SLOT_STATUS_EDIT')
+  @ApiOperation({
+    summary:
+      'บันทึกผลตรวจของช่องที่หมดเวลา: รถออกแล้ว / รถออกแล้วแต่มีรถอื่นจอด / แจ้งเตือน / ยังจอดอยู่',
+  })
   recordInspection(
     @CurrentUser() user: AuthUser,
     @Body() dto: RecordInspectionDto,
@@ -114,7 +126,7 @@ export class YardController {
   @PublishesSlots()
   @Delete('inspections/:id')
   @HttpCode(HttpStatus.NO_CONTENT)
-  @RequirePermission('SLOT_INSPECT')
+  @RequirePermission('SLOT_STATUS_EDIT')
   @ApiOperation({
     summary: 'เลิกทำ "รถออกแล้ว" (ผู้ตรวจคนเดิม ภายใน 10 นาที)',
   })
@@ -125,11 +137,32 @@ export class YardController {
     return this.yardService.undoInspection(user, id);
   }
 
+  @LogFailure({
+    module: 'INSPECTION',
+    functionName: 'RecordOtherVehicleLeft',
+    code: 'INSPECTION_FAILED',
+    message: 'ระบบบันทึกผลตรวจช่องจอดไม่สำเร็จ',
+    referenceType: 'PARKING_SLOT',
+  })
+  @PublishesSlots()
+  @Post('slots/:id/other-vehicle-left')
+  @HttpCode(HttpStatus.NO_CONTENT)
+  @RequirePermission('SLOT_STATUS_EDIT')
+  @ApiOperation({
+    summary: 'รถคันอื่นที่จอดแทนออกจากช่องแล้ว (เปิดให้จองตามปกติ)',
+  })
+  otherVehicleLeft(
+    @CurrentUser() user: AuthUser,
+    @Param('id', ParseIntPipe) id: number,
+  ): Promise<void> {
+    return this.yardService.recordOtherVehicleLeft(user, id);
+  }
+
   @Get('layout')
   @RequirePermission('LAYOUT_TOGGLE', 'LAYOUT_EDIT')
   @ApiOperation({ summary: 'ลานจอดและช่องจอดทั้งหมดพร้อมสถานะที่ตั้งไว้' })
-  layout(): Promise<LayoutLot[]> {
-    return this.yardService.getLayout();
+  layout(@Query() query: LayoutQueryDto): Promise<LayoutLot[]> {
+    return this.yardService.getLayout(query.date);
   }
 
   @PublishesSlots()

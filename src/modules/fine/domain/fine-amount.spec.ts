@@ -3,8 +3,7 @@ import { overtimeFine, overtimeMinutesAt, slotsFine } from './fine-amount.js';
 describe('fine for several slots', () => {
   const perSlot = overtimeFine({
     overtimeMinutes: 30,
-    pricePerSlotRound: 100,
-    multiplier: 2,
+    ratePerRound: 200,
     roundHours: 4,
   });
 
@@ -26,12 +25,11 @@ describe('fine for several slots', () => {
 });
 
 describe('overtime fine', () => {
-  it('charges each started 4-hour round at the booking price times the multiplier', () => {
+  it('charges each started 4-hour round at the overtime fine rate', () => {
     expect(
       overtimeFine({
         overtimeMinutes: 15 * 60 + 44,
-        pricePerSlotRound: 100,
-        multiplier: 2,
+        ratePerRound: 200,
         roundHours: 4,
       }),
     ).toMatchObject({ rounds: 4, amount: 800 });
@@ -41,8 +39,7 @@ describe('overtime fine', () => {
     expect(
       overtimeFine({
         overtimeMinutes: 5,
-        pricePerSlotRound: 100,
-        multiplier: 2,
+        ratePerRound: 200,
         roundHours: 4,
       }),
     ).toMatchObject({ rounds: 1, amount: 200 });
@@ -80,8 +77,7 @@ describe('overtime boundaries', () => {
   const fineFor = (overtimeMinutes: number) =>
     overtimeFine({
       overtimeMinutes,
-      pricePerSlotRound: 100,
-      multiplier: 2,
+      ratePerRound: 200,
       roundHours: 4,
     }).rounds;
 

@@ -17,8 +17,8 @@ import { DATE_PATTERN } from '../../../common/service-date.js';
 import type { PaymentPlan } from '../../payment/domain/schedule.js';
 
 const PAYMENT_PLANS: PaymentPlan[] = ['FULL', 'DAILY'];
-const LOT_CODE_MAX_LENGTH = 20;
-const LOT_CODE_FILTER_PATTERN = /^[A-Za-z0-9/]+$/;
+// ชื่อลาน (Parking.ParkingName nvarchar(500))
+const LOT_NAME_MAX_LENGTH = 500;
 const MAX_SLOTS_PER_BOOKING = 50;
 const MAX_DAYS_PER_PAYMENT = 366;
 const SEARCH_MAX_LENGTH = 50;
@@ -108,19 +108,25 @@ export class SearchQueryDto {
 }
 
 // ALL = ทุกรายการ ทีละหน้า; PENDING = ยังต้องชำระ; ACTIVE = ยังไม่จบ (รอชำระ/ยืนยันแล้ว และยังไม่เลยวันสุดท้าย)
+// ENDED = ใช้บริการจบแล้ว (ไม่รวมที่จบในวันนี้ ซึ่งอยู่ใน ACTIVE); CANCELLED = ยกเลิก — สองแบบนี้ทีละหน้าเหมือน ALL
 // PENDING / ACTIVE ส่งครบทุกรายการ ไม่ตัดหน้า — หน้ารอชำระ หน้าแรก และปฏิทินต้องไม่พลาดการจองเก่าที่ยังใช้อยู่
-export const BOOKING_SCOPES = ['ALL', 'PENDING', 'ACTIVE'] as const;
+export const BOOKING_SCOPES = [
+  'ALL',
+  'PENDING',
+  'ACTIVE',
+  'ENDED',
+  'CANCELLED',
+] as const;
 export type BookingScope = (typeof BOOKING_SCOPES)[number];
 
 // ตัวกรองที่ใช้ทั้งรายการและจำนวนรวม — กรองที่ server จะได้ครบทุกรายการ ไม่ใช่แค่หน้าที่โหลดแล้ว
 export class BookingFilterQueryDto extends SearchQueryDto {
   @ApiPropertyOptional({
-    description: 'รหัสลาน เช่น P5 — เฉพาะการจองที่มีช่องในลานนี้',
+    description: 'ชื่อลาน เช่น อาคารจอด 5 — เฉพาะการจองที่มีช่องในลานนี้',
   })
   @IsOptional()
   @IsString()
-  @MaxLength(LOT_CODE_MAX_LENGTH)
-  @Matches(LOT_CODE_FILTER_PATTERN)
+  @MaxLength(LOT_NAME_MAX_LENGTH)
   lot?: string;
 
   @ApiPropertyOptional({ enum: PAYMENT_PLANS })
@@ -137,7 +143,7 @@ export class ListBookingsQueryDto extends BookingFilterQueryDto {
 
   @ApiPropertyOptional({
     description:
-      'โหลดต่อ (scope ALL): เฉพาะการจองที่เลขที่น้อยกว่านี้ — ส่งเลขที่ของรายการสุดท้ายที่มีอยู่',
+      'โหลดต่อ (scope ALL, ENDED, CANCELLED): เฉพาะการจองที่เลขที่น้อยกว่านี้ — ส่งเลขที่ของรายการสุดท้ายที่มีอยู่',
   })
   @IsOptional()
   @IsString()

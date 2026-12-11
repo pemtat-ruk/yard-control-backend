@@ -17,13 +17,20 @@ async function bootstrap() {
   // รับ SIGTERM / SIGINT: หยุดรับ request ใหม่ รอของเดิมจบ แล้วปิดการเชื่อมต่อฐานข้อมูล
   app.enableShutdownHooks();
 
-  const docs = new DocumentBuilder()
-    .setTitle('Yard Control System API')
-    .setDescription('ระบบลานจอดรถจัดเรียงสินค้า')
-    .setVersion('1')
-    .build();
-  SwaggerModule.setup(DOCS_PATH, app, SwaggerModule.createDocument(app, docs));
+  // รายการ API ทั้งหมดช่วยผู้โจมตีหาทางเข้า จึงไม่เปิดบนระบบจริง
+  if (env.demoMode) {
+    const docs = new DocumentBuilder()
+      .setTitle('Yard Control System API')
+      .setDescription('ระบบลานจอดรถจัดเรียงสินค้า')
+      .setVersion('1')
+      .build();
+    SwaggerModule.setup(
+      DOCS_PATH,
+      app,
+      SwaggerModule.createDocument(app, docs),
+    );
+  }
 
-  await app.listen(env.port);
+  await app.listen(env.port, env.listenHost);
 }
 await bootstrap();

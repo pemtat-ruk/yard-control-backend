@@ -1,46 +1,21 @@
-import type { Department, Permission } from './permissions.js';
+import type { Department } from './permissions.js';
 
-// กลุ่มสิทธิ์ตาม Master data ของ SA (ตาราง Roles)
+// กลุ่มสิทธิ์ตาม Master data ของ SA (ตาราง Roles) เรียงตาม RoleID — สิทธิ์ของแต่ละกลุ่มอยู่ที่ sa-permissions.ts
 export const ROLE_NAMES = [
   'General User',
   'Admin Staff',
   'Admin Manager',
-  'IT Master',
   'Operation Inspector',
   'Operation Manager',
   'Executive Viewer',
+  'IT Master',
   'CRM',
 ] as const;
 export type RoleName = (typeof ROLE_NAMES)[number];
 
-// [ชั่วคราว] สิทธิ์ของแต่ละกลุ่ม — seed ลง Role_Permission_Matrix; รอ SA ยืนยัน (docs/sa-schema-tasks.md ข้อ 14)
-export const ROLE_PERMISSIONS: Record<RoleName, Permission[]> = {
-  'General User': [],
-  'Admin Staff': [
-    'BOOKING_CREATE_ON_BEHALF',
-    'BOOKING_IMPORT_LONG_TERM',
-    'REPORT_VIEW',
-  ],
-  'Admin Manager': [
-    'BOOKING_CREATE_ON_BEHALF',
-    'BOOKING_IMPORT_LONG_TERM',
-    'REPORT_VIEW',
-  ],
-  'IT Master': [
-    'LAYOUT_TOGGLE',
-    'LAYOUT_EDIT',
-    'PRICING_MANAGE',
-    'SETTINGS_MANAGE',
-    'REPORT_VIEW',
-  ],
-  'Operation Inspector': ['SLOT_INSPECT'],
-  // ตาม Matrix พ.ย. 2569: ตรวจสอบลานจอด + ค่าปรับ + รายงาน (อนุมัติ Blacklist รอฟีเจอร์)
-  'Operation Manager': ['SLOT_INSPECT', 'REPORT_VIEW'],
-  // ผู้บริหาร: ดูรายงานและแดชบอร์ด
-  'Executive Viewer': ['REPORT_VIEW'],
-  // ผู้ขอใช้บริการเข้าสู่ระบบด้วย CRM ไม่ได้ใช้กลุ่มสิทธิ์ของพนักงาน — มีไว้ให้ตรงกับ Master data
-  CRM: [],
-};
+// กลุ่มของผู้ขอใช้บริการ: เข้าสู่ระบบด้วย CRM สิทธิ์กำหนดในระบบ (CUSTOMER_PERMISSIONS)
+// ไม่ใช่กลุ่มของพนักงาน จึงให้พนักงานหรือแก้สิทธิ์ไม่ได้
+export const CUSTOMER_ROLE: RoleName = 'CRM';
 
 const ROLE_DEPARTMENT: Partial<Record<string, Department>> = {
   'Admin Staff': 'CUSTOMER_SERVICE',

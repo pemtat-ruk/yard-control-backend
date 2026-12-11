@@ -1,8 +1,9 @@
 import type { Prisma } from '@prisma/client';
 import { fromDbDate } from '../../common/service-date.js';
 import { customerName, userTypeOf } from '../auth/domain/customer.js';
-import { storedVat, type VatBreakdown } from '../payment/domain/vat.js';
-import { fromDueColumns } from '../payment/domain/due.js';
+import { type VatBreakdown } from '../payment/domain/vat.js';
+import { receiptOf } from '../payment/domain/receipt.js';
+import { earliestDue, fromDueColumns } from '../payment/domain/due.js';
 import type { PaymentPlan } from '../payment/domain/schedule.js';
 import { SLOT_WITH_LOT, sortedDbLabels } from '../yard/domain/slot-label.js';
 import {
@@ -14,6 +15,7 @@ import {
   bookingTypeOf,
   cancelReasonOf,
   PAY_PAID,
+  PAY_WAITING,
   paymentPlanOf,
   ticketNoFor,
   type BookingStatus,
@@ -46,6 +48,7 @@ export type BookingView = {
   totalAmount: number;
   paidAmount: number;
   // QR ที่รอสแกน และวันบริการที่ QR นี้ชำระ (dates)
+  // ยังไม่เคยชำระ (PENDING_PAYMENT): QR ล่าสุด แม้หมดอายุแล้ว (ขอใหม่ได้) และ expiresAt = หมดเวลาถือช่อง
   pendingPayment: {
     id: number;
     amount: number;
@@ -90,10 +93,10 @@ export const BOOKING_INCLUDE = {
     orderBy: { sequenceNo: 'asc' },
     include: {
       detail: { select: { usageDate: true } },
-      transactions: { select: { paymentId: true } },
+      // QR ที่ครอบคลุมงวดนี้ — ธุรกรรมของใบจองได้จากตรงนี้ (TransID ไม่มี FK ไปใบจอง)
+      paymentDetails: { select: { payment: true } },
     },
   },
-  transactions: { include: { receipt: true }, orderBy: { id: 'asc' } },
 } satisfies Prisma.BookingHeaderInclude;
 
 export type BookingRecord = Prisma.BookingHeaderGetPayload<{
@@ -121,6 +124,21 @@ export function shapeOf(
   );
 }
 
+type BookingPayment =
+  BookingRecord['schedules'][number]['paymentDetails'][number]['payment'];
+
+// ธุรกรรม QR ของใบจอง (ไม่ซ้ำ เรียงตามลำดับที่ออก) — QR ที่หมดอายุถูกตัดรายการย่อยออก จึงไม่อยู่ในนี้
+// ยกเว้น QR ล่าสุดของการจองที่ยังไม่เคยชำระ (ยังถือช่องอยู่ ต้องรู้ว่าจะขอใหม่ของวันไหน)
+export function paymentsOf(booking: Pick<BookingRecord, 'schedules'>) {
+  const byId = new Map<bigint, BookingPayment>();
+  for (const schedule of booking.schedules) {
+    for (const item of schedule.paymentDetails) {
+      byId.set(item.payment.id, item.payment);
+    }
+  }
+  return [...byId.values()].sort((a, b) => (a.id < b.id ? -1 : 1));
+}
+
 function sumAmounts(items: { amount: number }[]): number {
   return items.reduce((total, item) => total + item.amount, 0);
 }
@@ -134,13 +152,26 @@ export function toBookingView(
   const shape = shapeOf(booking, scheduleFor);
   const startDate = shape.dates[0] ?? today;
   const endDate = shape.dates.at(-1) ?? startDate;
-  const pending = booking.transactions.find(
-    (payment) => payment.status === 'PENDING' && payment.expiresAt > now,
-  );
-  const datesOf = (paymentId: number) =>
+  const status = bookingStatusOf(booking, endDate, today);
+  const payments = paymentsOf(booking);
+  const heldUntil =
+    status === 'PENDING_PAYMENT'
+      ? earliestDue(
+          booking.schedules
+            .filter((schedule) => schedule.paymentStatus === PAY_WAITING)
+            .map(({ dueDate, dueTime }) => fromDueColumns(dueDate, dueTime)),
+        )
+      : null;
+  const held = heldUntil !== null && heldUntil > now;
+  const pending = held
+    ? payments.filter((payment) => payment.status !== 'PAID').at(-1)
+    : payments.find(
+        (payment) => payment.status === 'PENDING' && payment.expiresAt > now,
+      );
+  const datesOf = (paymentId: bigint) =>
     booking.schedules
       .filter((schedule) =>
-        schedule.transactions.some((item) => item.paymentId === paymentId),
+        schedule.paymentDetails.some((item) => item.payment.id === paymentId),
       )
       .map(scheduleDate);
   const days = booking.schedules.map((schedule) => ({
@@ -154,7 +185,7 @@ export function toBookingView(
     bookingNo: booking.bookingNo,
     type: bookingTypeOf(booking.bookingType),
     plan: paymentPlanOf(booking.paymentType),
-    status: bookingStatusOf(booking, endDate, today),
+    status,
     cancelReason: cancelReasonOf(booking),
     customerName: customerName(booking.customer),
     customerType: userTypeOf(booking.customer.cusType),
@@ -173,9 +204,9 @@ export function toBookingView(
     paidAmount: sumAmounts(days.filter((day) => day.paid)),
     pendingPayment: pending
       ? {
-          id: pending.id,
+          id: Number(pending.id),
           amount: Number(pending.amount),
-          expiresAt: pending.expiresAt.toISOString(),
+          expiresAt: (held ? heldUntil : pending.expiresAt).toISOString(),
           dates: datesOf(pending.id),
         }
       : null,
@@ -186,19 +217,20 @@ export function toBookingView(
         ticketNo: ticketNoFor(booking.bookingNo, day.date),
         serviceDate: day.date,
       })),
-    receipts: booking.transactions.flatMap((payment) =>
-      payment.receipt
+    receipts: payments.flatMap((payment) => {
+      const receipt = receiptOf(payment);
+      return receipt
         ? [
             {
-              receiptNo: payment.receipt.receiptNo,
+              receiptNo: receipt.receiptNo,
               transactionNo: payment.transactionNo,
               amount: Number(payment.amount),
-              vat: storedVat(payment.receipt),
-              issuedAt: payment.receipt.issuedAt.toISOString(),
+              vat: receipt.vat,
+              issuedAt: receipt.issuedAt.toISOString(),
               dates: datesOf(payment.id),
             },
           ]
-        : [],
-    ),
+        : [];
+    }),
   };
 }

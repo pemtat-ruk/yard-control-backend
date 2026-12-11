@@ -15,5 +15,15 @@ describe('password hashing', () => {
 
   it('rejects accounts that have no password', () => {
     expect(verifyPassword('anything', null)).toBe(false);
+    expect(verifyPassword('', '                    ')).toBe(false);
+  });
+
+  // vwEmployee_List ของบริษัท: Password char(20) ข้อความธรรมดาเติมช่องว่างท้าย
+  it('checks plain-text passwords padded by a char column', () => {
+    const stored = 'pass1234'.padEnd(20, ' ');
+    expect(verifyPassword('pass1234', stored)).toBe(true);
+    expect(verifyPassword('pass123', stored)).toBe(false);
+    expect(verifyPassword('PASS1234', stored)).toBe(false);
+    expect(verifyPassword('', stored)).toBe(false);
   });
 });

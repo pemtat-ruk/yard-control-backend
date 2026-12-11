@@ -1,0 +1,281 @@
+{
+  "info": {
+    "name": "YCS - Payment Gateway (KBank QR)",
+    "description": "ทดสอบ QR Payment ของกสิกรผ่านระบบ Ewallet ของตลาด ตามเอกสาร \"API Payment Gateway - YCS\" (2 ธ.ค. 2569)\n\nก่อนใช้: ตั้งค่า collection variables\n- partnerId / partnerSecret: ค่าที่ผู้ดูแล Gateway ออกให้ (ใส่ใน Current value เท่านั้น ห้ามบันทึกลง Initial value หรือส่งไฟล์ที่มีค่าจริงต่อ)\n- ycsApiUrl: backend ของเรา เช่น http://localhost:4000/api/v1\n- callbackToken: ค่า PAYMENT_CALLBACK_TOKEN ใน .env ของ backend\n\nโฟลเดอร์ 1 ยิงไป Gateway จริง (GET พร้อม JSON body) (URL ในเอกสาร) — ได้ QR ที่จ่ายเงินได้จริง ใช้ยอดน้อยๆ\nโฟลเดอร์ 2 จำลองการแจ้งผลจาก Gateway มาที่ backend ของเรา (ใช้ได้เมื่อ PAYMENT_GATEWAY_MODE=kbank)",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    {
+      "key": "gatewayUrl",
+      "value": "https://taladnat.donmuangpattana.com/qrpayment/Ewallet/GenQRPayment"
+    },
+    {
+      "key": "partnerId",
+      "value": ""
+    },
+    {
+      "key": "partnerSecret",
+      "value": ""
+    },
+    {
+      "key": "amount",
+      "value": "1.00"
+    },
+    {
+      "key": "reference1",
+      "value": ""
+    },
+    {
+      "key": "partnerTxnUid",
+      "value": ""
+    },
+    {
+      "key": "qrCode",
+      "value": ""
+    },
+    {
+      "key": "ycsApiUrl",
+      "value": "http://localhost:4000/api/v1"
+    },
+    {
+      "key": "callbackToken",
+      "value": ""
+    },
+    {
+      "key": "callbackAmount",
+      "value": "1.00"
+    }
+  ],
+  "auth": {
+    "type": "basic",
+    "basic": [
+      {
+        "key": "username",
+        "value": "{{partnerId}}",
+        "type": "string"
+      },
+      {
+        "key": "password",
+        "value": "{{partnerSecret}}",
+        "type": "string"
+      }
+    ]
+  },
+  "item": [
+    {
+      "name": "1. Gateway (GenQRPayment)",
+      "description": "Authorization: Basic base64(partnerId:partnerSecret) — Postman สร้างให้จาก auth ของ collection\nreference1 = เลขธุรกรรมของเรา (ระบบใช้ PaymentTransNo) ว่างไว้ = สร้างเลขทดสอบให้ YCSTEST + เวลา",
+      "item": [
+        {
+          "name": "GenQRPayment (GET + JSON body ตามเอกสาร)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "// ไม่ได้ตั้ง reference1 = ใช้เลขทดสอบใหม่ทุกครั้ง",
+                  "if (!pm.collectionVariables.get('reference1')) {",
+                  "  pm.collectionVariables.set('reference1', 'YCSTEST' + Date.now());",
+                  "}",
+                  "if (!pm.collectionVariables.get('partnerId') || !pm.collectionVariables.get('partnerSecret')) {",
+                  "  throw new Error('ตั้ง partnerId และ partnerSecret ใน collection variables ก่อน');",
+                  "}"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200', () => pm.response.to.have.status(200));",
+                  "const body = pm.response.json();",
+                  "pm.test('มี qrCode', () => pm.expect(body.qrCode).to.be.a('string').and.not.empty);",
+                  "pm.test('reference1 ตรงกับที่ขอ', () => pm.expect(body.reference1).to.eql(pm.collectionVariables.get('reference1')));",
+                  "pm.test('ยอดตรงกับที่ขอ', () => pm.expect(Number(body.txnAmount)).to.eql(Number(pm.collectionVariables.get('amount'))));",
+                  "pm.collectionVariables.set('qrCode', body.qrCode || '');",
+                  "pm.collectionVariables.set('partnerTxnUid', body.partnerTxnUid || '');",
+                  "// เอา qrCode ไปสร้างรูป QR (เช่นเว็บสร้าง QR จากข้อความ) แล้วสแกนด้วยแอปธนาคาร",
+                  "console.log('qrCode:', body.qrCode);"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"txnAmount\": \"{{amount}}\",\n  \"reference1\": \"{{reference1}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{gatewayUrl}}"
+          },
+          "description": "ทดสอบ 3 ธ.ค. 2569: POST ได้ 405 Method Not Allowed; GET ได้คำตอบ — partnerId/secret ผิดได้ 400 \"Authorization header is Invalid Username or Password.\""
+        }
+      ]
+    },
+    {
+      "name": "2. YCS callback (จำลอง Gateway แจ้งผล)",
+      "description": "ยิงมาที่ backend ของเรา: POST {{ycsApiUrl}}/payments/gateway/callback/{{callbackToken}}\nreference1 ต้องเป็น PaymentTransNo ของรายการที่รอชำระในระบบ และ callbackAmount ต้องตรงยอดของรายการนั้นทุกสตางค์\nendpoint นี้ไม่ใช้ auth (Gateway ไม่ส่ง) — กันด้วย token ใน URL + partnerId + ยอดเงิน",
+      "auth": {
+        "type": "noauth"
+      },
+      "item": [
+        {
+          "name": "Callback - จ่ายสำเร็จ (statusCode 00)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 (รับเรื่องแล้ว)', () => pm.response.to.have.status(200));",
+                  "// ตรวจผลที่ GET /payments/:id หรือหน้าเว็บ: สถานะเป็น PAID และการจองยืนยันแล้ว"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"partnerTxnUid\": \"{{partnerTxnUid}}\",\n  \"partnerId\": \"{{partnerId}}\",\n  \"statusCode\": \"00\",\n  \"errorCode\": \"\",\n  \"errorDesc\": \"\",\n  \"merchantId\": \"BEV06000080200\",\n  \"txnAmount\": {{callbackAmount}},\n  \"txnCurrencyCode\": \"THB\",\n  \"loyaltyId\": \"\",\n  \"txnNo\": \"201802080035496\",\n  \"additionalInfo\": \"\",\n  \"cardScheme\": \"\",\n  \"cardNo\": \"\",\n  \"approvalCode\": \"\",\n  \"channel\": \"kplus\",\n  \"terminalId\": \"09000107\",\n  \"qrType\": \"3\",\n  \"reference1\": \"{{reference1}}\",\n  \"reference2\": \"\",\n  \"reference3\": \"\",\n  \"reference4\": \"\",\n  \"PayDate\": \"2026-12-03 10:00:00.000\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{ycsApiUrl}}/payments/gateway/callback/{{callbackToken}}"
+          }
+        },
+        {
+          "name": "Callback - ธนาคารแจ้งไม่สำเร็จ (statusCode 10)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 แต่ไม่ยืนยันการจอง (ลงประวัติ PAYMENT_GATEWAY_FAILED)', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"partnerTxnUid\": \"{{partnerTxnUid}}\",\n  \"partnerId\": \"{{partnerId}}\",\n  \"statusCode\": \"10\",\n  \"errorCode\": \"E001\",\n  \"errorDesc\": \"Test failure\",\n  \"txnAmount\": {{callbackAmount}},\n  \"txnCurrencyCode\": \"THB\",\n  \"channel\": \"kplus\",\n  \"terminalId\": \"09000107\",\n  \"qrType\": \"3\",\n  \"reference1\": \"{{reference1}}\",\n  \"reference2\": \"\",\n  \"reference3\": \"\",\n  \"reference4\": \"\",\n  \"PayDate\": \"2026-12-03 10:00:00.000\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{ycsApiUrl}}/payments/gateway/callback/{{callbackToken}}"
+          }
+        },
+        {
+          "name": "Callback - ยอดไม่ตรง (ขาด 1 สตางค์)",
+          "event": [
+            {
+              "listen": "prerequest",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "const short = (Math.round(Number(pm.collectionVariables.get('callbackAmount')) * 100) - 1) / 100;",
+                  "pm.variables.set('shortAmount', short.toFixed(2));"
+                ]
+              }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 200 แต่ไม่ยืนยันการจอง (ลงประวัติ PAYMENT_AMOUNT_MISMATCH)', () => pm.response.to.have.status(200));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"partnerTxnUid\": \"{{partnerTxnUid}}\",\n  \"partnerId\": \"{{partnerId}}\",\n  \"statusCode\": \"00\",\n  \"txnAmount\": {{shortAmount}},\n  \"txnCurrencyCode\": \"THB\",\n  \"txnNo\": \"201802080035497\",\n  \"channel\": \"kplus\",\n  \"terminalId\": \"09000107\",\n  \"qrType\": \"3\",\n  \"reference1\": \"{{reference1}}\",\n  \"reference2\": \"\",\n  \"reference3\": \"\",\n  \"reference4\": \"\",\n  \"PayDate\": \"2026-12-03 10:00:00.000\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{ycsApiUrl}}/payments/gateway/callback/{{callbackToken}}"
+          }
+        },
+        {
+          "name": "Callback - token ผิด (ต้องได้ 404)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "type": "text/javascript",
+                "exec": [
+                  "pm.test('HTTP 404', () => pm.response.to.have.status(404));"
+                ]
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"partnerId\": \"{{partnerId}}\",\n  \"statusCode\": \"00\",\n  \"txnAmount\": {{callbackAmount}},\n  \"reference1\": \"{{reference1}}\"\n}",
+              "options": {
+                "raw": {
+                  "language": "json"
+                }
+              }
+            },
+            "url": "{{ycsApiUrl}}/payments/gateway/callback/wrong-token"
+          }
+        }
+      ]
+    }
+  ]
+}

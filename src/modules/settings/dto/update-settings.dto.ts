@@ -1,15 +1,8 @@
 import { ApiProperty } from '@nestjs/swagger';
-import { IsInt, Matches, Max, Min } from 'class-validator';
-import {
-  NUMBER_LIMITS,
-  TRANSACTION_PREFIX_PATTERN,
-} from '../domain/settings.js';
+import { IsInt, Max, Min } from 'class-validator';
+import { NUMBER_LIMITS } from '../domain/settings.js';
 
 export class UpdateSettingsDto {
-  @ApiProperty({ example: 'YCS', description: 'ข้อ 7: รหัสนำหน้าเลขธุรกรรม' })
-  @Matches(TRANSACTION_PREFIX_PATTERN)
-  transactionPrefix: string;
-
   @ApiProperty({ example: 15, description: 'อายุ QR ชำระค่าจอง (นาที)' })
   @IsInt()
   @Min(NUMBER_LIMITS.qrTtlMinutes.min)
@@ -31,9 +24,12 @@ export class UpdateSettingsDto {
   @Max(NUMBER_LIMITS.notifyBeforeMinutes.max)
   notifyBeforeMinutes: number;
 
-  @ApiProperty({ example: 2, description: 'ตัวคูณค่าปรับจอดเกินเวลา' })
+  @ApiProperty({
+    example: 200,
+    description: 'อัตราค่าปรับจอดเกินเวลา (บาทต่อรอบที่เกินต่อช่อง) — FineRate',
+  })
   @IsInt()
-  @Min(NUMBER_LIMITS.fineMultiplier.min)
-  @Max(NUMBER_LIMITS.fineMultiplier.max)
-  fineMultiplier: number;
+  @Min(NUMBER_LIMITS.fineRatePerRound.min)
+  @Max(NUMBER_LIMITS.fineRatePerRound.max)
+  fineRatePerRound: number;
 }

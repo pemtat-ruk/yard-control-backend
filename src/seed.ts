@@ -1,16 +1,12 @@
 import 'dotenv/config';
 import { PrismaMssql } from '@prisma/adapter-mssql';
-import { PrismaClient } from '@prisma/client';
+import { PrismaClient, type Prisma } from '@prisma/client';
 import { toDbDate } from './common/service-date.js';
 import { env } from './config/env.js';
 import { formatCusId } from './modules/auth/domain/customer.js';
 import { hashPassword } from './modules/auth/domain/password.js';
-import { PERMISSIONS } from './modules/auth/domain/permissions.js';
-import {
-  ROLE_NAMES,
-  ROLE_PERMISSIONS,
-  type RoleName,
-} from './modules/auth/domain/roles.js';
+import { ROLE_NAMES, type RoleName } from './modules/auth/domain/roles.js';
+import { SA_ACTIONS, saRowsOf } from './modules/auth/domain/sa-permissions.js';
 import { DEFAULT_SCHEDULE } from './modules/booking/domain/rounds.js';
 import { roundRows } from './modules/layout/domain/round-set.js';
 import { REAL_LOTS, slotCodesOf } from './modules/yard/domain/lot-layouts.js';
@@ -21,6 +17,9 @@ const SEED_BY = 'SEED';
 // ชุดรอบ / เวอร์ชันผังแรกมีผลตั้งแต่วันนี้ย้อนไปพอ — ครอบคลุมการจองและรายงานย้อนหลังบนเครื่องทดสอบ
 const FIRST_EFFECTIVE_DATE = '2026-01-01';
 const FIRST_ROUND_NO = 'R2026-01-0001';
+// SEED_TARGET=sa: ฐานข้อมูลของ SA (YCSDB) — Master/Roles/สิทธิ์/เมนูของ SA มีอยู่แล้ว และ vwEmployee_List อ่านจาก ICORD2 ของบริษัท
+// จึงไม่แตะ Roles / Permission_Actions / Role_Permission_Matrix / ชื่อเมนู และห้ามเขียน view พนักงานเด็ดขาด
+const SA_DATABASE = process.env.SEED_TARGET === 'sa';
 
 // ───────── Master data (Program Specification_YCS – Master) ─────────
 
@@ -58,43 +57,6 @@ const BOOKING_STATUSES = [
   { bookingStatus: 'A', bookingTh: 'ปกติ', bookingEn: 'Active' },
   { bookingStatus: 'C', bookingTh: 'ยกเลิก', bookingEn: 'Cancel' },
 ];
-const COLORS = [
-  {
-    colorCode: 'G',
-    colorTh: 'เขียว',
-    colorEn: 'Green',
-    description: 'ช่องจอดว่าง(Available)',
-    htmlColorCode: '#008000',
-  },
-  {
-    colorCode: 'R',
-    colorTh: 'แดง',
-    colorEn: 'Red',
-    description: 'ช่องจอดไม่ว่าง / มีรถจอด (Occupied)',
-    htmlColorCode: '#dc143c',
-  },
-  {
-    colorCode: 'B',
-    colorTh: 'ดำ',
-    colorEn: 'Black',
-    description: 'ช่องจอดปิดใช้งาน (Closed)',
-    htmlColorCode: '#000000',
-  },
-  {
-    colorCode: 'Y',
-    colorTh: 'เหลือง',
-    colorEn: 'Yellow',
-    description: 'ช่องจอดหมดเวลาบริการ (Overtime)',
-    htmlColorCode: '#FFFF00',
-  },
-  {
-    colorCode: 'S',
-    colorTh: 'ฟ้า',
-    colorEn: 'Sky Blue',
-    description: 'ช่องจอดที่จัดสรร/สงวนสิทธิ์ (Reserved)',
-    htmlColorCode: '#87CEEB',
-  },
-];
 // คำอธิบายกลุ่มตาม Master data พ.ย. 2569
 const ROLE_DESCRIPTIONS: Record<RoleName, string> = {
   'General User': 'ผู้ใช้งานทั่วไป',
@@ -108,13 +70,27 @@ const ROLE_DESCRIPTIONS: Record<RoleName, string> = {
   'Executive Viewer': 'ผู้บริหารสำหรับดูข้อมูล',
   CRM: 'ผู้ขอใช้บริการ',
 };
-// สถานะช่องจอด (Master data: ParkingSlotStatus)
+// สถานะช่องจอด (Master data: ParkingSlotStatus ของ SA) [รหัส, ชื่อ, คำอธิบาย, สีลูกค้า (ไทย, อังกฤษ, รหัส), สีพนักงาน (ไทย, อังกฤษ, รหัส)]
+// สงวนสิทธิ์: ลูกค้าเห็นดำ (เหมือนปิด) พนักงานเห็นฟ้า
 const SLOT_STATUSES = [
-  ['AVAILABLE', 'ว่าง', 'ช่องจอดว่าง(Available)', 'เขียว', 'Green', '#008000'],
+  [
+    'AVAILABLE',
+    'ว่าง',
+    'ช่องจอดว่าง(Available)',
+    'เขียว',
+    'Green',
+    '#008000',
+    'เขียว',
+    'Green',
+    '#008000',
+  ],
   [
     'OCCUPIED',
     'ไม่ว่าง',
     'ช่องจอดไม่ว่าง / มีรถจอด (Occupied)',
+    'แดง',
+    'Red',
+    '#dc143c',
     'แดง',
     'Red',
     '#dc143c',
@@ -126,6 +102,9 @@ const SLOT_STATUSES = [
     'ดำ',
     'Black',
     '#000000',
+    'ดำ',
+    'Black',
+    '#000000',
   ],
   [
     'OVERTIME',
@@ -134,11 +113,17 @@ const SLOT_STATUSES = [
     'เหลือง',
     'Yellow',
     '#FFFF00',
+    'เหลือง',
+    'Yellow',
+    '#FFFF00',
   ],
   [
     'RESERVED',
     'สงวนสิทธิ์',
     'ช่องจอดที่จัดสรร/สงวนสิทธิ์ (Reserved)',
+    'ดำ',
+    'Black',
+    '#000000',
     'ฟ้า',
     'Sky Blue',
     '#87CEEB',
@@ -156,17 +141,18 @@ const SUB_MENUS = [
   ['กำหนดสิทธิ์สำหรับกลุ่มผู้ใช้งาน', 'Group Permissions', 11],
   ['Matrix สิทธิ์ตามกลุ่มผู้ใช้งาน', 'Permission Matrix', 11],
 ] as const;
-const PERMISSION_NAMES: Record<string, string> = {
-  BOOKING_CREATE_SELF: 'จองช่องจอดด้วยตนเอง',
-  BOOKING_CREATE_ON_BEHALF: 'จองแทนผู้ขอใช้บริการ',
-  BOOKING_IMPORT_LONG_TERM: 'นำเข้าข้อมูลจอง (ลูกค้าประจำ)',
-  LAYOUT_TOGGLE: 'เปิด/ปิดช่องจอด',
-  LAYOUT_EDIT: 'แก้ไขผังลานจอด',
-  PRICING_MANAGE: 'กำหนดราคา',
-  SLOT_INSPECT: 'ตรวจสอบลานจอด',
-  REPORT_VIEW: 'ดูรายงาน',
-  SETTINGS_MANAGE: 'ตั้งค่าระบบ',
-};
+// รหัสสิทธิ์ของ YCS ที่ใช้ก่อนเปลี่ยนมาใช้รหัสของ SA (30 พ.ย. 2569) — seedRoles แปลงให้ครั้งเดียว
+const LEGACY_ACTIONS = [
+  'BOOKING_CREATE_SELF',
+  'BOOKING_CREATE_ON_BEHALF',
+  'BOOKING_IMPORT_LONG_TERM',
+  'LAYOUT_TOGGLE',
+  'LAYOUT_EDIT',
+  'PRICING_MANAGE',
+  'SLOT_INSPECT',
+  'REPORT_VIEW',
+  'SETTINGS_MANAGE',
+];
 const MENUS = [
   ['ตารางการจอง', 'Calendar'],
   ['จองช่องจอด', 'Booking'],
@@ -184,20 +170,51 @@ const NOTIFICATION_SETTINGS = [
   {
     notiType: 'PAYMENT_DUE',
     notiNameTh: 'แจ้งเตือนชำระเงิน',
-    recipientType: 'CUSTOMER',
+    notiChannel: 'WEB',
     notiBeforeMinute: 30,
   },
   {
     notiType: 'PARKING_END_CUSTOMER',
     notiNameTh: 'แจ้งเตือนลูกค้าก่อนหมดเวลาใช้งานช่องจอด',
-    recipientType: 'CUSTOMER',
+    notiChannel: 'WEB',
     notiBeforeMinute: env.notifyBeforeMinutes,
   },
   {
     notiType: 'PARKING_END_INSPECTOR',
     notiNameTh: 'แจ้งเตือนผู้ตรวจสอบเมื่อหมดเวลาใช้งานช่องจอด',
-    recipientType: 'EMPLOYEE',
+    notiChannel: 'WEB',
     notiBeforeMinute: 0,
+  },
+  // ชนิดที่ไม่มีเวลาเตือนล่วงหน้า — มีแถวไว้ให้ NotificationLog อ้าง NotiID
+  {
+    notiType: 'BOOKING_CANCELLED',
+    notiNameTh: 'แจ้งลูกค้าเมื่อการจองถูกยกเลิกเพราะเกินกำหนดชำระ',
+    notiChannel: 'WEB',
+    notiBeforeMinute: null,
+  },
+  {
+    notiType: 'FINE_ISSUED',
+    notiNameTh: 'แจ้งลูกค้าเมื่อถูกบันทึกค่าปรับ',
+    notiChannel: 'WEB',
+    notiBeforeMinute: null,
+  },
+  {
+    notiType: 'OVERTIME_WARNING',
+    notiNameTh: 'แจ้งลูกค้าเมื่อผู้ตรวจพบจอดเกินเวลา ให้ย้ายรถ',
+    notiChannel: 'WEB',
+    notiBeforeMinute: null,
+  },
+  {
+    notiType: 'PAYMENT_SUCCESS',
+    notiNameTh: 'แจ้งลูกค้าเมื่อชำระค่าจองสำเร็จ',
+    notiChannel: 'WEB',
+    notiBeforeMinute: null,
+  },
+  {
+    notiType: 'PAYMENT_UNMATCHED',
+    notiNameTh: 'แจ้งฝ่ายบริการลูกค้าเมื่อเงินเข้าแต่ระบบรับไม่ได้',
+    notiChannel: 'WEB',
+    notiBeforeMinute: null,
   },
 ];
 const POLICIES = [
@@ -273,13 +290,6 @@ async function seedMasters(prisma: PrismaClient): Promise<void> {
       create: { ...row, createBy: SEED_BY },
     });
   }
-  for (const row of COLORS) {
-    await prisma.colorsStatus.upsert({
-      where: { colorCode: row.colorCode },
-      update: {},
-      create: { ...row, createBy: SEED_BY },
-    });
-  }
   for (const row of POLICIES) {
     await prisma.bookingPolicy.upsert({
       where: { policyCode: row.policyCode },
@@ -300,9 +310,12 @@ async function seedMasters(prisma: PrismaClient): Promise<void> {
     code,
     nameTh,
     description,
-    colorTh,
-    colorEn,
-    html,
+    cusColorTh,
+    cusColorEn,
+    cusColorCode,
+    empColorTh,
+    empColorEn,
+    empColorCode,
   ] of SLOT_STATUSES) {
     await prisma.parkingSlotStatus.upsert({
       where: { statusCode: code },
@@ -312,9 +325,12 @@ async function seedMasters(prisma: PrismaClient): Promise<void> {
         statusNameTh: nameTh,
         statusNameEn: code,
         description,
-        colorTh,
-        colorEn,
-        htmlColorCode: html,
+        cusColorTh,
+        cusColorEn,
+        cusColorCode,
+        empColorTh,
+        empColorEn,
+        empColorCode,
         createdBy: SEED_BY,
       },
     });
@@ -331,7 +347,7 @@ async function seedMasters(prisma: PrismaClient): Promise<void> {
     });
   }
   // ฐานข้อมูลที่มีเมนูอยู่แล้ว: เติม Route_Path และชื่อตาม Master data ล่าสุด (จับคู่ด้วยลำดับเมนู)
-  for (const [index, [th, en]] of MENUS.entries()) {
+  for (const [index, [th, en]] of SA_DATABASE ? [] : MENUS.entries()) {
     await prisma.menu_Groups.updateMany({
       where: { sequenceNo: index + 1 },
       data: { menuNameTh: th, menuNameEn: en, routePath: `/${en}` },
@@ -362,23 +378,45 @@ async function seedMasters(prisma: PrismaClient): Promise<void> {
       });
     }
   }
+
+  // อัตราค่าปรับจอดเกินเวลา (FineRate): 200 บาทต่อรอบที่เกินต่อช่อง — ฝ่าย IT เปลี่ยนได้ที่หน้าตั้งค่า
+  const fineRates = await prisma.fineRate.count({
+    where: { fineCategory: 'OVERTIME' },
+  });
+  if (fineRates === 0) {
+    await prisma.fineRate.create({
+      data: { fineCategory: 'OVERTIME', fineAmount: 200, createdBy: SEED_BY },
+    });
+  }
 }
 
-// กลุ่มสิทธิ์ 6 กลุ่มตาม Master data + สิทธิ์ของแต่ละกลุ่ม [ชั่วคราว รอ SA ยืนยัน]
-async function seedRoles(prisma: PrismaClient): Promise<Map<RoleName, bigint>> {
+// กลุ่มสิทธิ์ 8 กลุ่ม + สิทธิ์ของแต่ละกลุ่มตาม Master data ของ SA (ไม่ใช้กับฐานข้อมูลของ SA ซึ่งมีอยู่แล้ว)
+async function seedRoles(
+  prisma: Prisma.TransactionClient,
+): Promise<Map<RoleName, bigint>> {
   const actions = new Map<string, bigint>();
-  for (const code of PERMISSIONS) {
+  for (const { code, name, menuId, menuSubId } of SA_ACTIONS) {
+    const menu = { menuId, menuSubId: menuSubId === 0n ? null : menuSubId };
     const action = await prisma.permission_Actions.upsert({
       where: { actionCode: code },
-      update: {},
+      update: menu,
       create: {
         actionCode: code,
-        actionName: PERMISSION_NAMES[code],
+        actionName: name,
         createdBy: SEED_BY,
+        ...menu,
       },
     });
     actions.set(code, action.actionId);
   }
+  // ฐานข้อมูลที่ยังใช้รหัสเดิม: ลบรหัสเดิมแล้วตั้งสิทธิ์ใหม่ทุกกลุ่มตาม SA — ทำครั้งเดียว
+  // (ครั้งถัดไปไม่มีรหัสเดิมเหลือ สิทธิ์ที่แก้จากหน้าเว็บจึงไม่ถูกทับ)
+  const legacy = { actionCode: { in: LEGACY_ACTIONS } };
+  await prisma.role_Permission_Matrix.deleteMany({ where: { action: legacy } });
+  const { count } = await prisma.permission_Actions.deleteMany({
+    where: legacy,
+  });
+  const converted = count > 0;
   const roles = new Map<RoleName, bigint>();
   for (const name of ROLE_NAMES) {
     const existing = await prisma.roles.findFirst({
@@ -400,12 +438,14 @@ async function seedRoles(prisma: PrismaClient): Promise<Map<RoleName, bigint>> {
         where: { roleId: role.roleId },
         data: { roleDescription: ROLE_DESCRIPTIONS[name] },
       });
-      continue;
+      if (!converted) continue;
     }
     await prisma.role_Permission_Matrix.createMany({
-      data: ROLE_PERMISSIONS[name].map((code) => ({
+      data: saRowsOf(name).map((row) => ({
         roleId: role.roleId,
-        actionId: actions.get(code) as bigint,
+        menuId: row.menuId,
+        menuSubId: row.menuSubId,
+        actionId: row.action ? actions.get(row.action.code) : null,
         createdBy: SEED_BY,
       })),
     });
@@ -425,19 +465,15 @@ async function seedYard(prisma: PrismaClient): Promise<void> {
       })),
     });
   }
-  for (const [lotIndex, lot] of REAL_LOTS.entries()) {
-    const extra = await prisma.parkingExtra.findUnique({
-      where: { code: lot.code },
+  for (const lot of REAL_LOTS) {
+    const existing = await prisma.parking.findFirst({
+      where: { parkingName: lot.name },
     });
     const parkingId =
-      extra?.parkingId ??
+      existing?.parkingId ??
       (
         await prisma.parking.create({
-          data: {
-            parkingName: lot.name,
-            createdBy: SEED_BY,
-            extra: { create: { code: lot.code, sortOrder: lotIndex } },
-          },
+          data: { parkingName: lot.name, createdBy: SEED_BY },
         })
       ).parkingId;
     const slotIds: bigint[] = [];
@@ -473,8 +509,7 @@ async function seedYard(prisma: PrismaClient): Promise<void> {
     await prisma.parkingLayoutVersion.create({
       data: {
         parkingId,
-        roundNo: FIRST_ROUND_NO,
-        versionNo: 'V1',
+        versionNo: '1',
         effectiveDate: toDbDate(FIRST_EFFECTIVE_DATE),
         createdBy: SEED_BY,
         rates: {
@@ -490,7 +525,7 @@ async function seedAccounts(
   roles: Map<RoleName, bigint>,
 ): Promise<void> {
   const password = hashPassword(DEMO_EMPLOYEE_PASSWORD);
-  for (const employee of EMPLOYEES) {
+  for (const employee of SA_DATABASE ? [] : EMPLOYEES) {
     // ข้อมูลพนักงานจำลองแทน view ของบริษัท — ปุ่มเข้าสู่ระบบด่วนใช้รหัสผ่านทดสอบ จึงตั้งกลับทุกครั้ง
     await prisma.employeeView.upsert({
       where: { empCode: employee.code },
@@ -524,19 +559,38 @@ async function seedAccounts(
   }
 }
 
+// แปลงสิทธิ์ต้องสำเร็จทั้งหมดหรือไม่เปลี่ยนเลย (ค้างกลางทาง = พนักงานเสียสิทธิ์)
+const SEED_TRANSACTION = { timeout: 60_000 };
+
 const prisma = new PrismaClient({
-  adapter: new PrismaMssql(env.databaseUrl),
+  adapter: new PrismaMssql(env.databaseUrl ?? ''),
 });
+// กันพลาด: vwEmployee_List ที่เป็น view จริง = ฐานข้อมูลของบริษัท (อ่านจาก ICORD2)
+// seed แบบปกติจะเขียนรหัสผ่านทดสอบลง view นั้น — ต้องใช้ SEED_TARGET=sa เท่านั้น
+const companyView = await prisma.$queryRaw<{ n: number }[]>`
+  SELECT COUNT(*) AS n FROM sys.views WHERE name = 'vwEmployee_List'`;
+if (Number(companyView[0]?.n ?? 0) > 0 && !SA_DATABASE) {
+  await prisma.$disconnect();
+  throw new Error(
+    'vwEmployee_List is a company view: run with SEED_TARGET=sa to avoid writing to other databases',
+  );
+}
 try {
   await seedMasters(prisma);
-  const roles = await seedRoles(prisma);
-  // ผู้รับแจ้งเตือนรถหมดเวลา = กลุ่มผู้ตรวจสอบหน้างาน (NotificationSetting.RoleID ตาม Data Dictionary)
-  await prisma.notificationSetting.updateMany({
-    where: { notiType: 'PARKING_END_INSPECTOR', roleId: null },
-    data: { roleId: roles.get('Operation Inspector') },
-  });
+  const roles = SA_DATABASE
+    ? new Map<RoleName, bigint>()
+    : await prisma.$transaction((tx) => seedRoles(tx), SEED_TRANSACTION);
   await seedYard(prisma);
-  await seedAccounts(prisma, roles);
+  if (SA_DATABASE) {
+    // ลานที่ SA สร้างไว้แต่ยังไม่มีรายการช่อง: ปิดไว้ (ไม่ลบ) ใช้ลานจริงที่มีผังช่องแล้วแทน (27 พ.ย. 2569)
+    await prisma.parking.updateMany({
+      where: { parkingName: { notIn: REAL_LOTS.map((lot) => lot.name) } },
+      data: { isActive: false },
+    });
+  }
+  // ผู้ขอใช้บริการทดสอบ (CRMCustomer) ใส่ทั้งสองแบบ — พนักงานทดสอบใส่เฉพาะเครื่องของเรา
+  // ระบบจริงไม่สร้างบัญชีทดสอบ (รหัสผ่านอยู่ในโค้ด)
+  if (env.demoMode) await seedAccounts(prisma, roles);
 } finally {
   await prisma.$disconnect();
 }

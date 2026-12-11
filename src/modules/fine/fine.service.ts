@@ -1,5 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
-import type { Prisma } from '@prisma/client';
+import type { PaymentTransaction, Prisma } from '@prisma/client';
 import { ApiException } from '../../common/api-exception.js';
 import { nextDocumentNo } from '../../common/document-no.js';
 import {
@@ -7,23 +7,35 @@ import {
   bangkokInstant,
   fromDbDate,
 } from '../../common/service-date.js';
+import { loadOtherVehicles } from '../inspection/other-vehicle.js';
 import { SlotStatusTransService } from '../inspection/slot-status-trans.service.js';
+import { createNotification } from '../notification/notification-log.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import {
   dbSlotLabel,
   parseSlotLabel,
   SLOT_WITH_LOT,
 } from '../yard/domain/slot-label.js';
+import { lockSlot } from '../yard/yard-store.js';
 import { AuditService } from '../audit/audit.service.js';
 import type { AuthUser } from '../auth/auth.types.js';
 import { customerName, userTypeOf } from '../auth/domain/customer.js';
-import type { UserType } from '../auth/domain/permissions.js';
+import {
+  hasPermission,
+  type Permission,
+  type UserType,
+} from '../auth/domain/permissions.js';
+import { canAccessRecord } from '../auth/domain/record-access.js';
 import { PaymentService } from '../payment/payment.service.js';
 import { RoundsService } from '../rounds/rounds.service.js';
-import { SettingsService } from '../settings/settings.service.js';
+import {
+  SettingsService,
+  OVERTIME_FINE_CATEGORY,
+} from '../settings/settings.service.js';
 import { EventsService } from '../events/events.service.js';
 import { BOOKING_INCLUDE, shapeOf } from '../booking/booking-record.js';
 import { usageWindow } from '../booking/domain/rounds.js';
+import { OPEN_FINE } from './blocking-fine.js';
 import {
   overtimeFine,
   overtimeMinutesAt,
@@ -36,9 +48,11 @@ import type {
   FineTargetDto,
   ListFinesQueryDto,
 } from './dto/create-fine.dto.js';
-import { storedVat, type VatBreakdown } from '../payment/domain/vat.js';
+import { type VatBreakdown } from '../payment/domain/vat.js';
+import { receiptOf } from '../payment/domain/receipt.js';
 
 const MS_PER_DAY = 24 * 60 * 60 * 1000;
+const FINE_PAID = 'P';
 
 // จำนวนและยอดรวมของค่าปรับที่ตรงตัวกรอง (ทั้งระบบ ไม่ตัดหน้า)
 export type FineCounts = {
@@ -49,12 +63,13 @@ export type FineCounts = {
   paidAmount: number;
 };
 
-const PAID_WHERE: Prisma.FineWhereInput = { payment: { status: 'PAID' } };
-const UNPAID_WHERE: Prisma.FineWhereInput = { NOT: PAID_WHERE };
+// สถานะชำระอยู่ที่ Fine.PaymentStatus (W รอชำระ / P ชำระแล้ว) ตาม DDL ของ SA
+const PAID_WHERE: Prisma.FineWhereInput = { paymentStatus: FINE_PAID };
+const UNPAID_WHERE = OPEN_FINE;
 // cusType ของลูกค้าเสื้อเขียว — อื่นๆ (รวมว่าง) = ผู้ซื้อ ตรงกับ userTypeOf
 const LABOR_CUS_TYPE = 'Labor';
 
-// คำค้นที่เป็นรหัสช่อง: "P4-12" = ช่อง 12 ของลาน P4, "P4" = ทั้งลาน P4, "12" = ช่องที่มีเลขนี้ทุกลาน
+// คำค้นที่เป็นช่อง: "อาคารจอด 4 · 12" = ช่อง 12 ของลานนั้น, ชื่อลาน = ทั้งลาน, "12" = ช่องที่มีเลขนี้ทุกลาน
 function slotKeywordWhere(keyword: string): Prisma.FineWhereInput[] {
   const parsed = parseSlotLabel(keyword);
   if (parsed) {
@@ -63,7 +78,7 @@ function slotKeywordWhere(keyword: string): Prisma.FineWhereInput[] {
         detail: {
           slot: {
             slot: { contains: parsed.code },
-            parking: { extra: { code: { equals: parsed.lot } } },
+            parking: { parkingName: { equals: parsed.lot } },
           },
         },
       },
@@ -71,7 +86,7 @@ function slotKeywordWhere(keyword: string): Prisma.FineWhereInput[] {
   }
   return [
     { detail: { slot: { slot: { contains: keyword } } } },
-    { detail: { slot: { parking: { extra: { code: { equals: keyword } } } } } },
+    { detail: { slot: { parking: { parkingName: { contains: keyword } } } } },
   ];
 }
 
@@ -84,7 +99,8 @@ function fineFilterWhere(
   const labor = { cusType: LABOR_CUS_TYPE };
   return {
     AND: [
-      user.type === 'EMPLOYEE' ? {} : { cusId: user.id },
+      // ลูกค้าของค่าปรับ = ผู้จองของใบจอง (Fine ของ SA ไม่มี CusId)
+      user.type === 'EMPLOYEE' ? {} : { booking: { bookingCusId: user.id } },
       keyword
         ? {
             OR: [
@@ -115,14 +131,48 @@ function fineFilterWhere(
 }
 // ค่าปรับทีละหน้า (โหลดต่อด้วย before)
 const LIST_LIMIT = 50;
+const EXPORT_LIMIT = 1000;
+
+// เมนูของ SA ที่ดูค่าปรับได้: รายการจอง/ค่าปรับ และบันทึกค่าปรับ
+const VIEW_PERMISSIONS: Permission[] = ['BOOKING_VIEW', 'FINE_VIEW'];
+// เมนูรายการรอชำระเงินของ SA รวมค่าปรับที่ยังไม่ชำระ
+const PENDING_PERMISSIONS: Permission[] = ['PAYMENT_VIEW', 'PAYMENT_PAY'];
+
+export type FineExport = { items: FineView[]; truncated: boolean };
 
 const FINE_INCLUDE = {
   detail: { select: { slot: { select: SLOT_WITH_LOT } } },
-  payment: {
-    select: { status: true, transactionNo: true, receipt: true },
-  },
+  booking: { select: { bookingCusId: true } },
 } satisfies Prisma.FineInclude;
 type FineRecord = Prisma.FineGetPayload<{ include: typeof FINE_INCLUDE }>;
+
+type FinePayment = Pick<
+  PaymentTransaction,
+  'id' | 'status' | 'transactionNo' | 'paidAt' | 'amount' | 'expiresAt'
+>;
+
+// QR ล่าสุดของค่าปรับแต่ละใบ (ขอใหม่ได้เมื่อหมดอายุ) — ชำระแล้วคือใบที่มีใบเสร็จ
+// PaymentTransaction ผูกค่าปรับด้วย TransType FINE + TransID = FineNo (ไม่มี FK) จึงค้นแยก
+async function latestPayments(
+  db: PrismaService | Prisma.TransactionClient,
+  fineNos: string[],
+): Promise<Map<string, FinePayment>> {
+  const payments = await db.paymentTransaction.findMany({
+    where: { purpose: 'FINE', transId: { in: fineNos } },
+    orderBy: { id: 'asc' },
+    select: {
+      id: true,
+      transId: true,
+      status: true,
+      transactionNo: true,
+      paidAt: true,
+      amount: true,
+      expiresAt: true,
+    },
+  });
+  // เรียงจากเก่าไปใหม่ ใบหลังทับใบก่อน = เหลือใบล่าสุดของแต่ละค่าปรับ
+  return new Map(payments.map((payment) => [payment.transId, payment]));
+}
 
 type CustomerInfo = { name: string; type: UserType };
 
@@ -139,7 +189,7 @@ function overtimeReason(fine: SlotsFine, note?: string): string {
   ].filter(Boolean);
   const duration = parts.length > 0 ? parts.join(' ') : 'ไม่ถึง 1 นาที';
   const slots = fine.slots > 1 ? ` × ${fine.slots} ช่อง` : '';
-  const reason = `จอดเกินเวลา ${duration} (${fine.rounds} รอบ × ${fine.pricePerSlotRound} บาท × ${fine.multiplier}${slots})`;
+  const reason = `จอดเกินเวลา ${duration} (${fine.rounds} รอบ × ${fine.ratePerRound} บาท${slots})`;
   return note?.trim() ? `${reason} — ${note.trim()}` : reason;
 }
 
@@ -155,6 +205,8 @@ export type FineView = {
   createdAt: string;
   paymentId: number | null;
   paid: boolean;
+  // ใบนี้ปิดสิทธิ์จองอยู่ (ยังไม่ชำระ และยังไม่ได้รับอนุมัติให้จองได้)
+  blocksBooking: boolean;
   // ใบเสร็จค่าปรับ (Screen Design 6.12): มีเมื่อชำระแล้ว
   receipt: {
     receiptNo: string;
@@ -169,27 +221,35 @@ export type FineView = {
 function toFineView(
   fine: FineRecord,
   customers: Map<string, CustomerInfo>,
+  payment: FinePayment | undefined,
 ): FineView {
-  const customer = fine.cusId ? customers.get(fine.cusId) : undefined;
+  const cusId = fine.booking?.bookingCusId;
+  const customer = cusId ? customers.get(cusId) : undefined;
+  const receipt = payment ? receiptOf(payment) : null;
   return {
-    id: fine.id,
+    id: Number(fine.id),
     fineNo: fine.fineNo,
     customerName: customer?.name ?? null,
     slotCodes: [dbSlotLabel(fine.detail.slot)],
     bookingNo: fine.bookingNo,
-    reason: fine.reason,
+    reason: fine.description ?? '',
     amount: Number(fine.amount),
     createdAt: fine.createdDate.toISOString(),
-    paymentId: fine.paymentId,
-    paid: fine.payment?.status === 'PAID',
-    receipt: fine.payment?.receipt
-      ? {
-          receiptNo: fine.payment.receipt.receiptNo,
-          issuedAt: fine.payment.receipt.issuedAt.toISOString(),
-          transactionNo: fine.payment.transactionNo,
-          vat: storedVat(fine.payment.receipt),
-        }
-      : null,
+    paymentId: payment ? Number(payment.id) : null,
+    paid: fine.paymentStatus === FINE_PAID,
+    blocksBooking:
+      fine.isActive &&
+      !['P', 'C'].includes(fine.paymentStatus) &&
+      fine.approvedDate === null,
+    receipt:
+      receipt && payment
+        ? {
+            receiptNo: receipt.receiptNo,
+            issuedAt: receipt.issuedAt.toISOString(),
+            transactionNo: payment.transactionNo,
+            vat: receipt.vat,
+          }
+        : null,
     customerType: customer?.type ?? null,
   };
 }
@@ -199,6 +259,29 @@ function notFound(): ApiException {
     HttpStatus.NOT_FOUND,
     'RECORD_NOT_FOUND',
     'Fine not found',
+  );
+}
+
+function canAccessFine(
+  user: AuthUser,
+  fine: { createdBy: string; booking: { bookingCusId: string } | null },
+  ...anyOf: Permission[]
+): boolean {
+  const owner = {
+    customerId: fine.booking?.bookingCusId,
+    createdBy: fine.createdBy,
+  };
+  return canAccessRecord(user, owner, ...anyOf);
+}
+
+// รายการรวม: ลูกค้าถูกกรองเป็นของตนเองอยู่แล้ว พนักงานต้องมีสิทธิ์ดูค่าปรับ
+function assertCanList(user: AuthUser, ...also: Permission[]): void {
+  if (user.type !== 'EMPLOYEE') return;
+  if (hasPermission(user, ...VIEW_PERMISSIONS, ...also)) return;
+  throw new ApiException(
+    HttpStatus.FORBIDDEN,
+    'PERMISSION_DENIED',
+    'You do not have permission for this action',
   );
 }
 
@@ -216,10 +299,14 @@ export class FineService {
   ) {}
 
   private async customersOf(
-    fines: { cusId: string | null }[],
+    fines: { booking: { bookingCusId: string } | null }[],
   ): Promise<Map<string, CustomerInfo>> {
     const codes = [
-      ...new Set(fines.flatMap((fine) => (fine.cusId ? [fine.cusId] : []))),
+      ...new Set(
+        fines.flatMap((fine) =>
+          fine.booking ? [fine.booking.bookingCusId] : [],
+        ),
+      ),
     ];
     const rows = await this.prisma.cRMCustomer.findMany({
       where: { cusId: { in: codes } },
@@ -235,7 +322,32 @@ export class FineService {
 
   // ยอดค่าปรับ ณ ตอนนี้ ให้ผู้ตรวจสอบเห็นก่อนยืนยัน (คำนวณซ้ำตอนบันทึกจริง)
   async quote(dto: FineTargetDto, now: Date = new Date()): Promise<SlotsFine> {
-    return (await this.calculate(dto, now)).fine;
+    const { booking, detail, fine } = await this.calculate(dto, now);
+    await this.assertStillParked(this.prisma, booking.bookingNo, detail);
+    return fine;
+  }
+
+  // ปรับได้เฉพาะเมื่อรถของผู้จองยังอยู่: บันทึกว่าออกแล้ว หรือมีรถคันอื่นจอดแทน = ไม่ใช่ความผิดของผู้จองคนนี้
+  // (ถ้ายอมให้ปรับ ผลตรวจ "รถออกแล้ว" จะถูกเขียนทับ และช่องที่มีรถคันอื่นจะเปิดให้จองทันที)
+  private async assertStillParked(
+    client: PrismaService | Prisma.TransactionClient,
+    bookingNo: string,
+    detail: { parkingSlotId: bigint; usageDate: Date },
+  ): Promise<void> {
+    const slotId = Number(detail.parkingSlotId);
+    const vacated = await this.slotStatus.vacatedResult(client, {
+      bookingNo,
+      slotId,
+      serviceDate: fromDbDate(detail.usageDate),
+    });
+    const otherVehicles = await loadOtherVehicles(client, [slotId]);
+    if (vacated || otherVehicles.size > 0) {
+      throw new ApiException(
+        HttpStatus.CONFLICT,
+        'FINE_VEHICLE_LEFT',
+        'The booked vehicle has left this slot',
+      );
+    }
   }
 
   private async calculate(dto: FineTargetDto, now: Date) {
@@ -287,26 +399,37 @@ export class FineService {
         'This slot was not booked on the day that ended',
       );
     }
-    const { fineMultiplier } = await this.settings.current();
-    // ราคาต่อช่องต่อรอบ ณ วันที่จอง (BookingDetail.Amount)
-    const price = await this.prisma.bookingDetail.findFirst({
-      where: { bookingNo: booking.bookingNo },
-      select: { amount: true },
-    });
+    const rate = await this.currentRate();
     return {
       booking,
       detail,
       endsAt: windows[endedIndex].endsAt,
+      fineRateId: rate.fineRateId,
       fine: slotsFine(
         overtimeFine({
           overtimeMinutes: minutes,
-          pricePerSlotRound: Number(price?.amount ?? 0),
-          multiplier: fineMultiplier,
+          ratePerRound: Number(rate.fineAmount),
           roundHours: schedule.roundHours,
         }),
         1,
       ),
     };
+  }
+
+  // อัตราค่าปรับจอดเกินเวลาที่ใช้อยู่ (แถวล่าสุดที่เปิดใช้ของ OVERTIME) — ไม่มี = ตั้งค่าระบบไม่ครบ
+  private async currentRate() {
+    const rate = await this.prisma.fineRate.findFirst({
+      where: { fineCategory: OVERTIME_FINE_CATEGORY, isActive: true },
+      orderBy: { fineRateId: 'desc' },
+    });
+    if (!rate || rate.fineAmount === null) {
+      throw new ApiException(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'FINE_RATE_MISSING',
+        'No overtime fine rate is set',
+      );
+    }
+    return rate;
   }
 
   async create(
@@ -319,10 +442,13 @@ export class FineService {
       booking,
       detail,
       endsAt,
+      fineRateId,
       fine: calculated,
     } = await this.calculate(dto, now);
 
     const { fineId, paymentId } = await this.prisma.$transaction(async (tx) => {
+      // ล็อกช่องก่อนใบจอง: "รถออกแล้ว" ที่กดพร้อมกันต้องรอคิว แล้วผลหลังเห็นผลแรก
+      await lockSlot(tx, dto.slotId);
       // ล็อกใบจองนี้: ผู้ตรวจสองคนกดบันทึกค่าปรับพร้อมกันจะเข้าทีละคำขอ คำขอหลังเห็นค่าปรับของคำขอแรก
       await tx.$queryRaw`SELECT BookingNo FROM BookingHeader WITH (UPDLOCK, ROWLOCK) WHERE BookingNo = ${booking.bookingNo}`;
       // รายการจองหนึ่งแถว (ช่อง × วัน × รอบ) ถูกปรับได้ครั้งเดียว — การจองหลายวันที่เกินอีกวันเป็นอีกแถว ปรับใหม่ได้
@@ -338,30 +464,34 @@ export class FineService {
           [dbSlotLabel(fined.detail.slot)],
         );
       }
-      const payment = await this.payments.createPending(
-        tx,
-        {
-          purpose: 'FINE',
-          amount: calculated.total,
-          expiresAt: new Date(now.getTime() + finePaymentDays * MS_PER_DAY),
-        },
-        now,
-      );
+      await this.assertStillParked(tx, booking.bookingNo, detail);
       const fine = await tx.fine.create({
         data: {
           // รูปแบบตาม Data Dictionary: F ปี ค.ศ.-เดือน-เลขรัน (F2026-11-0001) รันใหม่ทุกเดือน
           fineNo: await nextDocumentNo(tx, 'F', user.id, now),
-          cusId: booking.bookingCusId,
           bookingNo: booking.bookingNo,
+          // เจ้าของค่าปรับ = ผู้จองของช่องนี้ (ค่าปรับรถที่ไม่ได้จองจะใช้ช่องนี้แทนใบจอง)
+          cusId: booking.bookingCusId,
           bookingDetailId: detail.bookingDetailId,
+          fineRateId,
           endDateTime: endsAt,
           overtimeMinute: Math.floor(calculated.overtimeMinutes),
-          issuedBy: user.id,
-          reason: overtimeReason(calculated, dto.note),
+          description: overtimeReason(calculated, dto.note),
           amount: calculated.total,
-          paymentId: payment.id,
+          createdBy: user.id,
         },
       });
+      const payment = await this.payments.createPending(
+        tx,
+        {
+          purpose: 'FINE',
+          transId: fine.fineNo,
+          amount: calculated.total,
+          actor: user.id,
+          expiresAt: new Date(now.getTime() + finePaymentDays * MS_PER_DAY),
+        },
+        now,
+      );
       // งานตรวจหน้างาน: ปิดงานด้วยผล "จอดเกินจริง" + ดำเนินการ "ปรับ" พร้อมเลขที่ค่าปรับ
       await this.slotStatus.recordResult(
         tx,
@@ -381,17 +511,20 @@ export class FineService {
         where: { parkingSlotId: detail.parkingSlotId },
         select: SLOT_WITH_LOT,
       });
-      await tx.notificationLog.create({
-        data: {
+      await createNotification(
+        tx,
+        {
           recipientType: 'CUSTOMER',
           recipientCode: booking.bookingCusId,
           type: 'FINE_ISSUED',
-          title: 'FINE_ISSUED',
-          body: `${fine.fineNo} · ${dbSlotLabel(slot)} · ${calculated.total.toLocaleString('th-TH')} บาท`,
-          dedupeKey: `fine:${fine.id}`,
+          message: `${fine.fineNo} · ${dbSlotLabel(slot)} · ${calculated.total.toLocaleString('th-TH')} บาท`,
+          // เรื่อง = เลขค่าปรับ, รายการย่อย = Fine.ID (หน้าเว็บใช้เปิดค่าปรับใบนั้น)
+          transId: fine.fineNo,
+          transDetailId: fine.id,
         },
-      });
-      return { fineId: fine.id, paymentId: payment.id };
+        now,
+      );
+      return { fineId: Number(fine.id), paymentId: Number(payment.id) };
     });
     this.events.notificationsCreated([booking.bookingCusId]);
     await this.audit.record({
@@ -419,13 +552,17 @@ export class FineService {
   ): Promise<{ paymentId: number }> {
     const fine = await this.prisma.fine.findUnique({
       where: { id },
-      include: { payment: true },
+      include: { booking: { select: { bookingCusId: true } } },
     });
     // ไม่ใช่เจ้าของ = ตอบเหมือนไม่มีรายการ ไม่บอกว่ามีอยู่จริง
-    if (!fine || (user.type !== 'EMPLOYEE' && fine.cusId !== user.id)) {
+    // ผู้ตรวจที่บันทึกค่าปรับได้ ออก QR ให้ลูกค้าที่อยู่หน้างานชำระได้ด้วย
+    if (!fine || !canAccessFine(user, fine, 'PAYMENT_PAY', 'FINE_CREATE')) {
       throw notFound();
     }
-    if (fine.payment?.status === 'PAID') {
+    const current = (await latestPayments(this.prisma, [fine.fineNo])).get(
+      fine.fineNo,
+    );
+    if (fine.paymentStatus === FINE_PAID) {
       throw new ApiException(
         HttpStatus.CONFLICT,
         'FINE_ALREADY_PAID',
@@ -433,36 +570,35 @@ export class FineService {
       );
     }
     const { finePaymentDays } = await this.settings.current();
-    if (fine.payment?.status === 'PENDING' && fine.payment.expiresAt > now) {
-      return { paymentId: fine.payment.id };
+    if (current?.status === 'PENDING' && current.expiresAt > now) {
+      return { paymentId: Number(current.id) };
     }
 
     return this.prisma.$transaction(async (tx) => {
-      if (fine.paymentId !== null) {
-        await tx.paymentTransaction.updateMany({
-          where: { id: fine.paymentId, status: 'PENDING' },
-          data: { status: 'EXPIRED' },
-        });
-      }
+      // QR เดิมที่ยังค้างของค่าปรับใบนี้หมดอายุไป แล้วออก QR ใหม่ผูกกับค่าปรับเดิม
+      await tx.paymentTransaction.updateMany({
+        where: { purpose: 'FINE', transId: fine.fineNo, status: 'PENDING' },
+        data: { status: 'EXPIRED' },
+      });
       const payment = await this.payments.createPending(
         tx,
         {
           purpose: 'FINE',
+          transId: fine.fineNo,
           amount: Number(fine.amount),
           expiresAt: new Date(now.getTime() + finePaymentDays * MS_PER_DAY),
+          actor: user.id,
         },
         now,
       );
-      await tx.fine.update({
-        where: { id },
-        data: { paymentId: payment.id },
-      });
-      return { paymentId: payment.id };
+      return { paymentId: Number(payment.id) };
     });
   }
 
-  // ผู้ขอใช้บริการเห็นเฉพาะค่าปรับของตนเอง พนักงานเห็นทั้งหมด
+  // ผู้ขอใช้บริการเห็นเฉพาะค่าปรับของตนเอง พนักงานที่มีสิทธิ์ดูเห็นทั้งหมด
+  // (เมนูรายการรอชำระเห็นเฉพาะใบที่ยังไม่ชำระ)
   async list(user: AuthUser, query: ListFinesQueryDto): Promise<FineView[]> {
+    assertCanList(user, ...(query.unpaid ? PENDING_PERMISSIONS : []));
     const fines = await this.prisma.fine.findMany({
       where: {
         AND: [
@@ -476,14 +612,47 @@ export class FineService {
       orderBy: { id: 'desc' },
       take: query.unpaid ? undefined : LIST_LIMIT,
     });
-    const customers = await this.customersOf(fines);
-    return fines.map((fine) => toFineView(fine, customers));
+    return this.toViews(fines);
+  }
+
+  private async toViews(fines: FineRecord[]): Promise<FineView[]> {
+    const [customers, payments] = await Promise.all([
+      this.customersOf(fines),
+      latestPayments(
+        this.prisma,
+        fines.map((fine) => fine.fineNo),
+      ),
+    ]);
+    return fines.map((fine) =>
+      toFineView(fine, customers, payments.get(fine.fineNo)),
+    );
+  }
+
+  // ส่งออกทุกใบที่ตรงตัวกรอง (ไม่ใช่แค่หน้าที่โหลดแล้ว)
+  async export(user: AuthUser, query: FineFilterQueryDto): Promise<FineExport> {
+    const fines = await this.prisma.fine.findMany({
+      where: fineFilterWhere(user, query),
+      include: FINE_INCLUDE,
+      orderBy: { id: 'desc' },
+      take: EXPORT_LIMIT + 1,
+    });
+    await this.audit.record({
+      actor: user.id,
+      action: 'FINE_EXPORT',
+      entity: 'fine',
+      detail: { count: Math.min(fines.length, EXPORT_LIMIT) },
+    });
+    return {
+      items: await this.toViews(fines.slice(0, EXPORT_LIMIT)),
+      truncated: fines.length > EXPORT_LIMIT,
+    };
   }
 
   // จำนวนค่าปรับทั้งหมดที่ตรงตัวกรอง แยกชำระแล้ว/ค้างชำระ (ไม่ตัดหน้า) — ตัวเลขบนชิปของหน้ารายการ
   async count(user: AuthUser, query: FineFilterQueryDto): Promise<FineCounts> {
+    assertCanList(user, ...PENDING_PERMISSIONS);
     const where = fineFilterWhere(user, query);
-    const [all, paid] = await Promise.all([
+    const [all, paid, unpaid] = await Promise.all([
       this.prisma.fine.aggregate({
         where,
         _count: { _all: true },
@@ -494,28 +663,36 @@ export class FineService {
         _count: { _all: true },
         _sum: { amount: true },
       }),
+      this.prisma.fine.aggregate({
+        where: { AND: [where, UNPAID_WHERE] },
+        _count: { _all: true },
+        _sum: { amount: true },
+      }),
     ]);
-    const allAmount = Number(all._sum.amount ?? 0);
-    const paidAmount = Number(paid._sum.amount ?? 0);
     return {
       total: all._count._all,
       paid: paid._count._all,
-      unpaid: all._count._all - paid._count._all,
-      paidAmount,
-      unpaidAmount: allAmount - paidAmount,
+      unpaid: unpaid._count._all,
+      paidAmount: Number(paid._sum.amount ?? 0),
+      unpaidAmount: Number(unpaid._sum.amount ?? 0),
     };
   }
 
   // ใบเดียว (หน้าใบเสร็จค่าปรับ) — ผู้ขอใช้บริการเปิดได้เฉพาะของตนเอง ของคนอื่น = ไม่พบ
   async get(user: AuthUser, id: number): Promise<FineView> {
-    const fine = await this.prisma.fine.findFirst({
-      where: {
-        id,
-        ...(user.type === 'EMPLOYEE' ? {} : { cusId: user.id }),
-      },
+    const fine = await this.prisma.fine.findUnique({
+      where: { id },
       include: FINE_INCLUDE,
     });
-    if (!fine) throw notFound();
-    return toFineView(fine, await this.customersOf([fine]));
+    const allowed =
+      fine &&
+      canAccessFine(user, fine, ...VIEW_PERMISSIONS, ...PENDING_PERMISSIONS);
+    if (!allowed) throw notFound();
+    const payments = await latestPayments(this.prisma, [fine.fineNo]);
+    return toFineView(
+      fine,
+      await this.customersOf([fine]),
+      payments.get(fine.fineNo),
+    );
   }
 }

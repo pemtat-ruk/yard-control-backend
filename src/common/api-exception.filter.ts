@@ -48,6 +48,45 @@ function isPayloadTooLarge(exception: unknown): boolean {
   );
 }
 
+// error หนึ่งตัวตอบ client ด้วย status และรหัสอะไร — expected = false คือ error ที่ระบบไม่คาดคิด
+export function errorResponseOf(exception: unknown): {
+  status: number;
+  error: ErrorDetail;
+  expected: boolean;
+} {
+  if (exception instanceof ApiException) {
+    const { code, message, details } = exception;
+    return {
+      status: exception.getStatus(),
+      error: { code, message, details },
+      expected: true,
+    };
+  }
+  if (exception instanceof HttpException) {
+    const status = exception.getStatus();
+    return {
+      status,
+      error: {
+        code: HttpStatus[status] ?? 'HTTP_ERROR',
+        message: exception.message,
+      },
+      expected: true,
+    };
+  }
+  if (isPayloadTooLarge(exception)) {
+    return { ...PAYLOAD_TOO_LARGE, expected: true };
+  }
+  if (exception instanceof Prisma.PrismaClientKnownRequestError) {
+    const known = PRISMA_ERRORS[exception.code];
+    if (known) return { ...known, expected: true };
+  }
+  return {
+    status: HttpStatus.INTERNAL_SERVER_ERROR,
+    error: { code: 'INTERNAL_ERROR', message: 'Internal server error' },
+    expected: false,
+  };
+}
+
 // แปลง error ทุกชนิดเป็นรูปแบบเดียว: { "error": { "code", "message", "details"?, "requestId" } }
 @Catch()
 export class ApiExceptionFilter implements ExceptionFilter {
@@ -56,44 +95,12 @@ export class ApiExceptionFilter implements ExceptionFilter {
   catch(exception: unknown, host: ArgumentsHost): void {
     const http = host.switchToHttp();
     const request = http.getRequest<Request>();
-    const { status, error } = this.toResponse(exception);
+    const { status, error, expected } = errorResponseOf(exception);
+    // error ที่ไม่คาดคิด: เก็บรายละเอียดไว้ใน log ไม่ส่งให้ client
+    if (!expected) this.logger.error(exception);
     // requestId ให้ผู้ใช้แจ้งปัญหาแล้วทีมค้น log บรรทัดเดียวกันได้
     const requestId = typeof request.id === 'string' ? request.id : undefined;
     const body: ErrorBody = { error: { ...error, requestId } };
     http.getResponse<Response>().status(status).json(body);
-  }
-
-  private toResponse(exception: unknown): {
-    status: number;
-    error: ErrorDetail;
-  } {
-    if (exception instanceof ApiException) {
-      const { code, message, details } = exception;
-      return {
-        status: exception.getStatus(),
-        error: { code, message, details },
-      };
-    }
-    if (exception instanceof HttpException) {
-      const status = exception.getStatus();
-      return {
-        status,
-        error: {
-          code: HttpStatus[status] ?? 'HTTP_ERROR',
-          message: exception.message,
-        },
-      };
-    }
-    if (isPayloadTooLarge(exception)) return PAYLOAD_TOO_LARGE;
-    if (exception instanceof Prisma.PrismaClientKnownRequestError) {
-      const known = PRISMA_ERRORS[exception.code];
-      if (known) return known;
-    }
-    // error ที่ไม่คาดคิด: เก็บรายละเอียดไว้ใน log ไม่ส่งให้ client
-    this.logger.error(exception);
-    return {
-      status: HttpStatus.INTERNAL_SERVER_ERROR,
-      error: { code: 'INTERNAL_ERROR', message: 'Internal server error' },
-    };
   }
 }

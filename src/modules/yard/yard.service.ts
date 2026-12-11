@@ -11,7 +11,12 @@ import {
   SlotStatusTransService,
   type InspectionAction,
   type InspectionResult,
+  type SlotUse,
 } from '../inspection/slot-status-trans.service.js';
+import {
+  blockedByOtherVehicle,
+  loadOtherVehicles,
+} from '../inspection/other-vehicle.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
 import type { AuthUser } from '../auth/auth.types.js';
@@ -25,8 +30,9 @@ import {
   usageWindow,
   validateBookingRequest,
   type BookingRequest,
+  type RoundSchedule,
 } from '../booking/domain/rounds.js';
-import { LayoutService } from '../layout/layout.service.js';
+import { LayoutService, type LayoutIndex } from '../layout/layout.service.js';
 import { RoundsService } from '../rounds/rounds.service.js';
 import { freeSlotCount, type Occupancy } from './domain/availability.js';
 import { checkInspectionUndo } from './domain/inspection-undo.js';
@@ -37,7 +43,20 @@ import {
 } from './domain/layout-input.js';
 import { layoutOf } from './domain/lot-layouts.js';
 import type { LotLayout } from './domain/lot-layout.js';
-import { compareSlotLabels, slotLabel } from './domain/slot-label.js';
+import {
+  otherVehicleBlock,
+  overlaps,
+  requestWindows,
+} from './domain/other-vehicle.js';
+import {
+  compareSlotLabels,
+  dbSlotLabel,
+  slotLabel,
+  SLOT_LABEL_SEPARATOR,
+  SLOT_WITH_LOT,
+} from './domain/slot-label.js';
+import { EventsService } from '../events/events.service.js';
+import { createNotificationsOnce } from '../notification/notification-log.js';
 import {
   isBookableBy,
   resolveStatus,
@@ -56,16 +75,21 @@ import type {
   UpdateLotLayoutDto,
   UpdateSlotStatusDto,
 } from './dto/yard.dto.js';
-import { VACATED_RESULTS } from './dto/yard.dto.js';
 import {
   ACTIVE_LOT,
+  closedLotIds,
   HOLDING_BOOKING,
+  LOT_CLOSED_REASON,
+  SLOT_OWN_CONTROL,
   loadActiveSlots,
   loadBookingUsages,
   loadOccupancies,
+  lockSlot,
   lotFromDb,
   controlInEffect,
   NOT_DELETED_SLOT,
+  slotsOnDates,
+  type SlotRow,
 } from './yard-store.js';
 
 export type SlotView = {
@@ -91,7 +115,24 @@ export type SlotUsage = {
   fine: { id: number; amount: number; paid: boolean } | null;
 };
 
-export type LiveSlotView = SlotView & { usage?: SlotUsage };
+// มีรถคันอื่นจอดในช่อง (รถของผู้จองออกไปแล้ว)
+export type OtherVehicle = {
+  since: string; // เวลาที่ผู้ตรวจบันทึก
+  // การจองที่กำลังใช้หรือใช้รอบถัดไป เรียงตามเวลา — เข้าจอดไม่ได้ถ้ารถยังไม่ออก ระบบไม่ยกเลิกหรือย้ายให้
+  bookings: SlotUsage[];
+};
+
+export type LiveSlotView = SlotView & {
+  usage?: SlotUsage;
+  otherVehicle?: OtherVehicle;
+};
+
+// การใช้ช่อง ณ เวลานี้ ต่อช่อง
+type CurrentUses = {
+  active: Map<number, SlotUsage>;
+  overtime: Map<number, SlotUsage>; // ครั้งล่าสุดที่หมดเวลา และยังไม่บันทึกว่ารถออก
+  coming: Map<number, SlotUsage[]>; // กำลังใช้และจะใช้ เรียงตามเวลาเริ่ม
+};
 
 // จำนวนช่องที่ยังจองได้ สำหรับปุ่มรอบและปุ่มวันในหน้าจอง — null = คำขอนั้นจองไม่ได้ตามกติกา (เช่น รอบที่จบไปแล้ว)
 export type AvailabilitySummary = {
@@ -103,6 +144,8 @@ export type LiveYard = { now: string; slots: LiveSlotView[] };
 
 export type LayoutLot = LotInfo & {
   id: number;
+  // วันเริ่มใช้ของผังที่แสดง (เวอร์ชันที่มีผลในวันที่ขอ)
+  effectiveFrom: string | null;
   slots: {
     id: number;
     code: string;
@@ -112,10 +155,13 @@ export type LayoutLot = LotInfo & {
 
 // ลานจอดสำหรับวาดผัง: ชื่อ และผังของลาน (null = เรียงช่องแถวละ 6 แบบตั้งต้น)
 export type LotInfo = {
+  id: number; // ParkingID — ช่อง "ID ลานจอด" ของแบบฟอร์มนำเข้า
   code: string;
   name: string;
   isOpen: boolean;
   layout: LotLayout | null;
+  // ผังที่ตั้งไว้ล่วงหน้า (หลังวันนี้) — หน้าจองวาดผังของวันที่เลือก
+  upcoming: { effectiveFrom: string; layout: LotLayout | null }[];
 };
 
 // ตารางช่อง × รอบของวันเดียว (แบบไฟล์ Excel ที่ฝ่ายบริการลูกค้าใช้อยู่): ใครใช้ช่องไหนรอบไหน
@@ -152,9 +198,10 @@ const INSPECTION_OUTCOME: Record<
 };
 
 export function viewerOf(user: AuthUser): SlotViewer {
-  if (hasPermission(user, 'SLOT_INSPECT')) return 'INSPECTOR';
+  // ผู้ที่จองแทนได้มาก่อน: IT มีทั้งสองสิทธิ์ ต้องเลือกช่องสงวนสิทธิ์ได้เหมือนตอนบันทึกการจอง
   if (hasPermission(user, 'BOOKING_CREATE_ON_BEHALF'))
     return 'CUSTOMER_SERVICE';
+  if (hasPermission(user, 'SLOT_INSPECT')) return 'INSPECTOR';
   return user.type === 'EMPLOYEE' ? 'STAFF' : 'CUSTOMER';
 }
 
@@ -207,6 +254,7 @@ export class YardService {
     private readonly rounds: RoundsService,
     private readonly layout: LayoutService,
     private readonly slotStatus: SlotStatusTransService,
+    private readonly events: EventsService,
   ) {}
 
   private async perDay(): Promise<(serviceDate: string) => number> {
@@ -214,28 +262,52 @@ export class YardService {
     return (serviceDate) => roundsPerDay(scheduleFor(serviceDate));
   }
 
-  private async findLots() {
-    const lots = await this.prisma.parking.findMany({
-      where: ACTIVE_LOT,
-      include: { extra: true },
-    });
+  // ผังของลานในวันนั้น (LayoutJson ของเวอร์ชันที่มีผล) และผังที่ตั้งไว้หลังจากนั้น
+  private async findLots(index: LayoutIndex, date: string) {
+    const [lots, closed] = await Promise.all([
+      this.prisma.parking.findMany({
+        where: ACTIVE_LOT,
+        select: { parkingId: true, parkingName: true },
+      }),
+      closedLotIds(this.prisma),
+    ]);
     return lots
       .map((parking) => {
-        const lot = lotFromDb(parking);
-        // ผังที่แอดมินบันทึกไว้ก่อน ไม่มีจึงใช้ผังตั้งต้นของลาน
-        const saved = parseStoredLayout(parking.extra?.layout ?? null);
-        return { ...lot, layout: saved ?? layoutOf(lot.code) };
+        const lot = lotFromDb(parking, closed);
+        // ไม่เคยแก้ผัง = ผังตั้งต้นของลานจริง
+        const drawing = (json: string | null) =>
+          parseStoredLayout(json) ?? layoutOf(lot.code);
+        return {
+          ...lot,
+          layout: drawing(index.layoutJsonOn(lot.id, date)),
+          upcoming: index.upcoming(lot.id, date).map((version) => ({
+            effectiveFrom: version.effectiveFrom,
+            layout: drawing(version.layoutJson),
+          })),
+        };
       })
-      .sort((a, b) => a.sortOrder - b.sortOrder || a.id - b.id);
+      .sort((a, b) => a.id - b.id);
   }
 
   async getLots(): Promise<LotInfo[]> {
-    return (await this.findLots()).map((lot) => ({
+    const index = await this.layout.layoutIndex();
+    return (await this.findLots(index, todayInBangkok())).map((lot) => ({
+      id: lot.id,
       code: lot.code,
       name: lot.name,
       isOpen: lot.isOpen,
       layout: lot.layout,
+      upcoming: lot.upcoming,
     }));
+  }
+
+  // ช่องที่ยังไม่ถูกลบ และอยู่ในผังของทุกวันที่ระบุ
+  private async slotsOn(dates: string[]): Promise<SlotRow[]> {
+    const [slots, index] = await Promise.all([
+      loadActiveSlots(this.prisma),
+      this.layout.layoutIndex(),
+    ]);
+    return slotsOnDates(slots, index, dates);
   }
 
   // ช่องจอดทั้งหมดพร้อมสถานะ ณ ช่วงเวลาที่จะจอง (ทุกวันในช่วง ใช้ช่วงเวลาเดียวกับวันแรก)
@@ -259,14 +331,25 @@ export class YardService {
     }
     const viewer = viewerOf(user);
     const schedule = scheduleFor(request.startDate);
-    const takenSlotIds = await this.findTakenSlotIds(request, schedule);
-    const slots = await loadActiveSlots(this.prisma);
+    const [takenSlotIds, blockedSlotIds] = await Promise.all([
+      this.findTakenSlotIds(request, schedule),
+      blockedByOtherVehicle(
+        this.prisma,
+        requestWindows(request, schedule),
+        new Date(),
+        scheduleFor,
+      ),
+    ]);
+    // ช่องต้องอยู่ในผังทุกวันที่จอง (ผังที่ตั้งล่วงหน้าอาจเพิ่ม/เอาช่องออก)
+    const slots = await this.slotsOn([
+      ...new Set(expandRounds(request, schedule).map((key) => key.serviceDate)),
+    ]);
 
     return slots.map((slot) => {
       const status = resolveStatus({
         baseStatus: slot.baseStatus,
         lotOpen: slot.lot.isOpen,
-        occupied: takenSlotIds.has(slot.id),
+        occupied: takenSlotIds.has(slot.id) || blockedSlotIds.has(slot.id),
         overtime: false,
       });
       return {
@@ -283,7 +366,7 @@ export class YardService {
     const schedule = (await this.rounds.resolver())(date);
     const rounds = listRounds(schedule);
     const [slots, details] = await Promise.all([
-      loadActiveSlots(this.prisma),
+      this.slotsOn([date]),
       this.prisma.bookingDetail.findMany({
         where: { usageDate: toDbDate(date), booking: HOLDING_BOOKING },
         select: {
@@ -336,20 +419,38 @@ export class YardService {
     const today = todayInBangkok(now);
     const viewer = viewerOf(user);
     const scheduleFor = await this.rounds.resolver();
-    const slots = await loadActiveSlots(this.prisma);
-    const bookableIds = slots
-      .filter((slot) =>
-        isBookableBy(
-          resolveStatus({
-            baseStatus: slot.baseStatus,
-            lotOpen: slot.lot.isOpen,
-            occupied: false,
-            overtime: false,
-          }),
-          viewer,
+    const [slots, index, otherVehicles] = await Promise.all([
+      loadActiveSlots(this.prisma),
+      this.layout.layoutIndex(),
+      loadOtherVehicles(this.prisma),
+    ]);
+    const block = otherVehicleBlock(now, scheduleFor);
+    const bookable = slots.filter((slot) =>
+      isBookableBy(
+        resolveStatus({
+          baseStatus: slot.baseStatus,
+          lotOpen: slot.lot.isOpen,
+          occupied: false,
+          overtime: false,
+        }),
+        viewer,
+      ),
+    );
+    // ช่องที่จองได้ของคำขอหนึ่ง = ช่องที่อยู่ในผังทุกวันของคำขอนั้น และไม่มีรถคันอื่นจอดในช่วงที่ขอ
+    const bookableFor = (candidate: BookingRequest) => {
+      const schedule = scheduleFor(candidate.startDate);
+      const dates = [
+        ...new Set(
+          expandRounds(candidate, schedule).map((key) => key.serviceDate),
         ),
-      )
-      .map((slot) => slot.id);
+      ];
+      const blocked = requestWindows(candidate, schedule).some((window) =>
+        overlaps(window, block),
+      );
+      return slotsOnDates(bookable, index, dates)
+        .map((slot) => slot.id)
+        .filter((id) => !blocked || !otherVehicles.has(id));
+    };
 
     const roundRequests = Array.from(
       { length: roundsPerDay(scheduleFor(request.startDate)) },
@@ -386,7 +487,7 @@ export class YardService {
     const count = (candidate: BookingRequest) =>
       isValid(candidate)
         ? freeSlotCount(
-            bookableIds,
+            bookableFor(candidate),
             occupancies,
             candidate,
             scheduleFor(candidate.startDate),
@@ -394,7 +495,7 @@ export class YardService {
         : null;
 
     return {
-      total: bookableIds.length,
+      total: slotsOnDates(bookable, index, [request.startDate]).length,
       rounds: roundRequests.map((candidate) => ({
         index: candidate.startRound,
         available: count(candidate),
@@ -431,35 +532,90 @@ export class YardService {
   // สถานะ ณ เวลานี้ของทุกช่อง รวมช่องที่หมดเวลาแล้ว (ข้อ 4, 5)
   async getLive(user: AuthUser, now: Date = new Date()): Promise<LiveYard> {
     const viewer = viewerOf(user);
+    const scheduleFor = await this.rounds.resolver();
+    const [slots, { active, overtime, coming }, otherVehicles] =
+      await Promise.all([
+        this.slotsOn([todayInBangkok(now)]),
+        this.currentUses(this.prisma, now, scheduleFor),
+        loadOtherVehicles(this.prisma),
+      ]);
+    const block = otherVehicleBlock(now, scheduleFor);
+
+    // ใครใช้ช่องไหนเป็นข้อมูลลูกค้า: เห็นได้เฉพาะผู้ตรวจและผู้ที่ดูรายการจองหรือตารางการจองได้
+    const canSeeUsage = hasPermission(
+      user,
+      'SLOT_INSPECT',
+      'BOOKING_VIEW',
+      'BOOKING_SCHEDULE_VIEW',
+    );
+    if (canSeeUsage) await this.attachFines(overtime);
+    return {
+      now: now.toISOString(),
+      slots: slots.map((slot) => {
+        const parkedSince = otherVehicles.get(slot.id);
+        const status = resolveStatus({
+          baseStatus: slot.baseStatus,
+          lotOpen: slot.lot.isOpen,
+          occupied: active.has(slot.id) || parkedSince !== undefined,
+          overtime: overtime.has(slot.id),
+        });
+        const view: LiveSlotView = {
+          id: slot.id,
+          lot: slot.lot.code,
+          code: slot.code,
+          status: visibleStatus(status, viewer),
+          bookable: isBookableBy(status, viewer),
+        };
+        if (!canSeeUsage) return view;
+        if (parkedSince === undefined)
+          return {
+            ...view,
+            usage: active.get(slot.id) ?? overtime.get(slot.id),
+          };
+        return {
+          ...view,
+          // ช่องหมดเวลาที่ซ่อนอยู่จะแสดงหลังรถคันอื่นออก (ตอนนี้ปรับหรือบันทึกผลไม่ได้)
+          usage: active.get(slot.id),
+          otherVehicle: {
+            since: parkedSince.toISOString(),
+            bookings: (coming.get(slot.id) ?? []).filter(
+              (usage) => new Date(usage.startsAt) < block.endsAt,
+            ),
+          },
+        };
+      }),
+    };
+  }
+
+  // การใช้ช่อง ณ เวลานี้ (ทุกช่อง หรือช่องเดียว) — ผังสดและการบันทึกผลตรวจใช้กติกาเดียวกัน
+  private async currentUses(
+    client: PrismaService | Prisma.TransactionClient,
+    now: Date,
+    scheduleFor: (serviceDate: string) => RoundSchedule,
+    slotId?: number,
+  ): Promise<CurrentUses> {
     const today = todayInBangkok(now);
     const since = addDays(today, -LIVE_LOOKBACK_DAYS);
-
-    const [slots, bookings, vacated, scheduleFor] = await Promise.all([
-      loadActiveSlots(this.prisma),
+    const [bookings, vacated] = await Promise.all([
       loadBookingUsages(
-        this.prisma,
-        { from: since, to: today },
-        await this.perDay(),
+        client,
+        // ถึงพรุ่งนี้: รอบถัดไปอาจเป็นของวันบริการถัดไป
+        { from: since, to: addDays(today, 1) },
+        (date) => roundsPerDay(scheduleFor(date)),
+        slotId === undefined
+          ? {}
+          : { details: { some: { parkingSlotId: slotId } } },
       ),
-      this.prisma.slotInspection.findMany({
-        where: {
-          result: { in: VACATED_RESULTS },
-          usageDate: { gte: toDbDate(since) },
-        },
-        select: { parkingSlotId: true, bookingNo: true, usageDate: true },
-      }),
-      this.rounds.resolver(),
+      this.slotStatus.vacatedSince(toDbDate(since), client),
     ]);
     const vacatedKeys = new Set(
-      vacated.map(
-        (row) =>
-          `${row.parkingSlotId}:${row.bookingNo}:${fromDbDate(row.usageDate)}`,
-      ),
+      vacated.map((use) => `${use.slotId}:${use.bookingNo}:${use.serviceDate}`),
     );
 
-    // ต่อช่อง: เก็บการใช้งานที่กำลังเกิดขึ้น และการใช้งานที่หมดเวลาล่าสุด
     const active = new Map<number, SlotUsage>();
-    const overtime = new Map<number, SlotUsage>();
+    const coming = new Map<number, SlotUsage[]>();
+    // ครั้งล่าสุดที่จบแล้ว รวมที่รถออกแล้ว: รถคันล่าสุดออกไป = การหมดเวลาครั้งก่อนหน้าจบไปด้วย
+    const ended = new Map<number, { usage: SlotUsage; overtime: boolean }>();
     for (const booking of bookings) {
       for (const serviceDate of booking.dates) {
         const window = usageWindow(
@@ -485,39 +641,29 @@ export class YardService {
             fine: null,
           };
           if (phase === 'ACTIVE') active.set(slotId, usage);
-          const latest = overtime.get(slotId);
+          if (phase === 'ACTIVE' || phase === 'UPCOMING')
+            coming.set(slotId, [...(coming.get(slotId) ?? []), usage]);
+          const latest = ended.get(slotId);
           if (
-            phase === 'OVERTIME' &&
+            window.endsAt <= now &&
             booking.paid &&
-            (!latest || latest.endsAt < usage.endsAt)
+            (!latest || latest.usage.endsAt < usage.endsAt)
           ) {
-            overtime.set(slotId, usage);
+            ended.set(slotId, { usage, overtime: phase === 'OVERTIME' });
           }
         }
       }
     }
-
-    const canSeeUsage = viewer !== 'CUSTOMER';
-    if (canSeeUsage) await this.attachFines(overtime);
+    for (const usages of coming.values())
+      usages.sort((a, b) => a.startsAt.localeCompare(b.startsAt));
     return {
-      now: now.toISOString(),
-      slots: slots.map((slot) => {
-        const status = resolveStatus({
-          baseStatus: slot.baseStatus,
-          lotOpen: slot.lot.isOpen,
-          occupied: active.has(slot.id),
-          overtime: overtime.has(slot.id),
-        });
-        const usage = active.get(slot.id) ?? overtime.get(slot.id);
-        return {
-          id: slot.id,
-          lot: slot.lot.code,
-          code: slot.code,
-          status: visibleStatus(status, viewer),
-          bookable: isBookableBy(status, viewer),
-          usage: canSeeUsage ? usage : undefined,
-        };
-      }),
+      active,
+      coming,
+      overtime: new Map(
+        [...ended].flatMap(([id, last]) =>
+          last.overtime ? [[id, last.usage] as const] : [],
+        ),
+      ),
     };
   }
 
@@ -532,7 +678,7 @@ export class YardService {
         createdDate: { gte: new Date(earliestEnd) },
       },
       include: {
-        payment: { select: { status: true } },
+        booking: { select: { bookingCusId: true } },
         detail: { select: { parkingSlotId: true } },
       },
       orderBy: { createdDate: 'desc' },
@@ -541,14 +687,14 @@ export class YardService {
       const fine = fines.find(
         (item) =>
           Number(item.detail.parkingSlotId) === slotId &&
-          item.cusId === usage.customerId &&
+          item.booking?.bookingCusId === usage.customerId &&
           item.createdDate.toISOString() >= usage.endsAt,
       );
       usage.fine = fine
         ? {
-            id: fine.id,
+            id: Number(fine.id),
             amount: Number(fine.amount),
-            paid: fine.payment?.status === 'PAID',
+            paid: fine.paymentStatus === 'P',
           }
         : null;
     }
@@ -575,102 +721,232 @@ export class YardService {
       },
     });
     if (used === 0) throw notFound('This booking does not use this slot');
-    const key = {
-      parkingSlotId: dto.slotId,
-      bookingNo: dto.bookingId,
-      usageDate: toDbDate(dto.serviceDate),
-      result: dto.result,
-    };
-    // ผลเดียวกันของช่อง/การจอง/วันเดียวกันมีแถวเดียว: ล็อกแถวช่องก่อน คำขอพร้อมกันรอคิวแล้วได้แถวเดิม
-    // (เดิมได้ 2 แถว — "เลิกทำ" ลบได้แถวเดียว ช่องจึงยังเป็นรถออก)
-    return this.prisma.$transaction(async (tx) => {
-      await tx.$queryRaw`SELECT ParkingSlotID FROM ParkingSlot WITH (UPDLOCK, ROWLOCK) WHERE ParkingSlotID = ${dto.slotId}`;
-      const existing = await tx.slotInspection.findFirst({
-        where: key,
-        select: { id: true },
-      });
-      if (existing) return { id: existing.id };
-      const inspection = await tx.slotInspection.create({
-        data: { ...key, inspectedBy: user.id },
-      });
-      // งานตรวจหน้างาน (ParkingInspection): ผลตรวจ + การดำเนินการตาม Data Dictionary
+    const scheduleFor = await this.rounds.resolver();
+    // ผลตรวจเก็บในงานตรวจหน้างาน (ParkingInspection) 1 งานต่อการใช้ช่อง 1 ครั้ง
+    // ล็อกแถวช่องก่อน คำขอพร้อมกันของช่องเดียวกันจึงเข้าคิว ไม่สร้างงานตรวจซ้ำ (การจองช่องนี้ก็ล็อกแถวเดียวกัน)
+    let warned: string | null = null;
+    const result = await this.prisma.$transaction(async (tx) => {
+      await lockSlot(tx, dto.slotId);
+      const now = new Date();
       const outcome = INSPECTION_OUTCOME[dto.result];
-      await this.slotStatus.recordResult(
+      const use = {
+        bookingNo: dto.bookingId,
+        slotId: dto.slotId,
+        serviceDate: dto.serviceDate,
+      };
+      // บันทึกว่ารถออกไปแล้ว: กดผลเดิมซ้ำได้ผลตรวจเดิมโดยไม่เปลี่ยนอะไร ผลอื่นบันทึกทับไม่ได้
+      const vacated = await this.slotStatus.vacatedResult(tx, use);
+      if (vacated?.result === outcome.result) return { id: Number(vacated.id) };
+      if (vacated) {
+        throw new ApiException(
+          HttpStatus.CONFLICT,
+          'INSPECTION_ALREADY_VACATED',
+          'This vehicle was already recorded as gone',
+        );
+      }
+      await this.assertOvertime(tx, use, now, scheduleFor);
+      const inspectionId = await this.slotStatus.recordResult(
         tx,
-        {
-          bookingNo: dto.bookingId,
-          slotId: dto.slotId,
-          serviceDate: dto.serviceDate,
-        },
+        use,
         outcome.result,
         outcome.action,
         user.id,
-        new Date(),
+        now,
         { remark: note || undefined },
       );
-      return { id: inspection.id };
+      if (inspectionId === null)
+        throw notFound('This booking does not use this slot on that day');
+      if (dto.result === 'WARNING') warned = await this.warnCustomer(tx, use, note, now);
+      return { id: Number(inspectionId) };
+    });
+    if (warned) this.events.notificationsCreated([warned]);
+    return result;
+  }
+
+  // ผู้ตรวจเลือก "แจ้งเตือน": ส่งถึงผู้จองให้ย้ายรถก่อนโดนปรับ (พร้อมหมายเหตุของผู้ตรวจ)
+  // บันทึกซ้ำของการใช้ช่องเดิมแจ้งครั้งเดียว — คืนรหัสลูกค้าเมื่อสร้างแจ้งเตือนใหม่
+  private async warnCustomer(
+    tx: Prisma.TransactionClient,
+    use: { bookingNo: string; slotId: number; serviceDate: string },
+    note: string,
+    now: Date,
+  ): Promise<string | null> {
+    const detail = await tx.bookingDetail.findFirst({
+      where: {
+        bookingNo: use.bookingNo,
+        parkingSlotId: use.slotId,
+        usageDate: toDbDate(use.serviceDate),
+      },
+      select: {
+        bookingDetailId: true,
+        booking: { select: { bookingCusId: true } },
+        slot: { select: SLOT_WITH_LOT },
+      },
+    });
+    const customer = detail?.booking?.bookingCusId;
+    if (!detail || !customer) return null;
+    const created = await createNotificationsOnce(
+      tx,
+      [
+        {
+          recipientType: 'CUSTOMER',
+          recipientCode: customer,
+          type: 'OVERTIME_WARNING',
+          message: `${use.bookingNo} · ${dbSlotLabel(detail.slot)} · ${note}`,
+          transId: use.bookingNo,
+          transDetailId: detail.bookingDetailId,
+        },
+      ],
+      now,
+    );
+    return created.length > 0 ? customer : null;
+  }
+
+  // บันทึกผลได้เฉพาะช่องที่เป็นสีเหลืองเพราะการใช้ครั้งนี้ (Screen Design หน้า 15–16)
+  // ยังไม่หมดเวลา มีคนจองรอบนี้แล้ว หรือมีรถคันอื่นจอดอยู่ = ช่องเป็นสีแดง บันทึกไม่ได้
+  private async assertOvertime(
+    tx: Prisma.TransactionClient,
+    use: SlotUse,
+    now: Date,
+    scheduleFor: (serviceDate: string) => RoundSchedule,
+  ): Promise<void> {
+    const { slotId } = use;
+    const uses = await this.currentUses(tx, now, scheduleFor, slotId);
+    const otherVehicles = await loadOtherVehicles(tx, [slotId]);
+    const current = uses.overtime.get(slotId);
+    if (
+      current?.bookingNo !== use.bookingNo ||
+      current.serviceDate !== use.serviceDate ||
+      uses.active.has(slotId) ||
+      otherVehicles.has(slotId)
+    ) {
+      throw new ApiException(
+        HttpStatus.CONFLICT,
+        'SLOT_NOT_OVERTIME',
+        'Results can be recorded only while the slot is overtime',
+      );
+    }
+  }
+
+  // รถคันอื่นที่จอดแทนออกไปแล้ว: ช่องกลับเป็นสถานะตามการจองและการเปิด/ปิดช่อง — กดซ้ำได้ ไม่มีอะไรเปลี่ยน
+  async recordOtherVehicleLeft(user: AuthUser, slotId: number): Promise<void> {
+    await this.prisma.$transaction(async (tx) => {
+      await lockSlot(tx, slotId);
+      const slot = await tx.parkingSlot.findUnique({
+        where: { parkingSlotId: slotId },
+        select: { slot: true, parking: { select: { parkingName: true } } },
+      });
+      if (!slot) throw notFound('Slot not found');
+      const cleared = await this.slotStatus.clearOtherVehicle(
+        tx,
+        slotId,
+        user.id,
+        new Date(),
+      );
+      if (cleared === 0) return;
+      await this.audit.record(
+        {
+          actor: user.id,
+          action: 'OTHER_VEHICLE_LEFT',
+          entity: 'parking_slot',
+          entityId: slotId,
+          detail: { label: slotLabel(slot.parking.parkingName, slot.slot) },
+        },
+        tx,
+      );
     });
   }
 
-  // เลิกทำ "รถออกแล้ว" ที่เพิ่งกด: ลบผลตรวจ ช่องกลับเป็นหมดเวลาตามเดิม
+  // เลิกทำผลตรวจที่เพิ่งบันทึก: ช่องกลับเป็นหมดเวลาตามเดิม
   async undoInspection(
     user: AuthUser,
     id: number,
     now: Date = new Date(),
   ): Promise<void> {
-    const inspection = await this.prisma.slotInspection.findUnique({
-      where: { id },
+    const found = await this.prisma.parkingInspection.findUnique({
+      where: { id: BigInt(id) },
+      select: { trans: { select: { parkingSlotId: true } } },
     });
-    if (!inspection) throw notFound('Inspection not found');
-    const error = checkInspectionUndo(inspection, user.id, now);
-    if (error) {
-      throw new ApiException(
-        HttpStatus.UNPROCESSABLE_ENTITY,
-        error,
-        error === 'INSPECTION_UNDO_EXPIRED'
-          ? 'Too late to undo this result'
-          : 'Only the inspector who recorded this result can undo it',
-      );
-    }
-    // งานตรวจกลับเป็นรอตรวจ สถานะช่องกลับเป็นหมดเวลา — ลบผลกับย้อนสถานะพร้อมกัน
-    await this.prisma.$transaction(async (tx) => {
-      await tx.slotInspection.delete({ where: { id } });
-      await this.slotStatus.reopen(
-        tx,
+    if (!found) throw notFound('Inspection not found');
+    // งานตรวจกลับเป็นรอตรวจ สถานะช่องกลับเป็นหมดเวลา — ทำพร้อมกันใน transaction เดียว
+    // ล็อกช่องแล้วอ่านใหม่: อีกคนอาจเพิ่งบันทึกว่ารถคันอื่นออกไปแล้ว
+    const inspection = await this.prisma.$transaction(async (tx) => {
+      await lockSlot(tx, Number(found.trans.parkingSlotId));
+      const current = await tx.parkingInspection.findUniqueOrThrow({
+        where: { id: BigInt(id) },
+        include: {
+          trans: {
+            select: {
+              parkingSlotId: true,
+              status: { select: { statusCode: true } },
+              detail: { select: { bookingNo: true } },
+            },
+          },
+        },
+      });
+      const error = checkInspectionUndo(
         {
-          bookingNo: inspection.bookingNo,
-          slotId: Number(inspection.parkingSlotId),
-          serviceDate: fromDbDate(inspection.usageDate),
+          ...current,
+          otherVehicleLeft:
+            current.inspectionResult === 'OCCUPIED' &&
+            current.trans.status.statusCode !== 'OCCUPIED',
         },
         user.id,
         now,
       );
+      if (error) {
+        throw new ApiException(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          error,
+          error === 'INSPECTION_UNDO_EXPIRED'
+            ? 'Too late to undo this result'
+            : 'This result cannot be undone, or someone else recorded it',
+        );
+      }
+      await this.slotStatus.reopen(tx, current, user.id, now);
+      return current;
     });
     await this.audit.record({
       actor: user.id,
       action: 'INSPECTION_UNDO',
-      entity: 'slot_inspection',
+      entity: 'parking_inspection',
       entityId: id,
       detail: {
-        slotId: Number(inspection.parkingSlotId),
-        bookingNo: inspection.bookingNo,
+        slotId: Number(inspection.trans.parkingSlotId),
+        bookingNo: inspection.trans.detail.bookingNo,
       },
     });
   }
 
   // ───────── จัดการผัง (ฝ่าย IT) ─────────
 
-  async getLayout(): Promise<LayoutLot[]> {
-    const [lots, slots] = await Promise.all([
-      this.findLots(),
+  // ผังและช่องของเวอร์ชันที่มีผลในวันนั้น (ไม่ส่ง = วันนี้) พร้อมผังที่ตั้งไว้หลังจากนั้น
+  async getLayout(date: string = todayInBangkok()): Promise<LayoutLot[]> {
+    const index = await this.layout.layoutIndex();
+    const [lots, allSlots] = await Promise.all([
+      this.findLots(index, date),
       loadActiveSlots(this.prisma),
     ]);
+    const slots = slotsOnDates(allSlots, index, [date]);
+    const versions = await this.prisma.parkingLayoutVersion.findMany({
+      where: { isActive: true, effectiveDate: { lte: toDbDate(date) } },
+      select: { parkingId: true, effectiveDate: true },
+      orderBy: { effectiveDate: 'asc' },
+    });
+    const effectiveOf = new Map(
+      versions.map((version) => [
+        Number(version.parkingId),
+        fromDbDate(version.effectiveDate),
+      ]),
+    );
     return lots.map((lot) => ({
       id: lot.id,
       code: lot.code,
       name: lot.name,
       isOpen: lot.isOpen,
       layout: lot.layout,
+      upcoming: lot.upcoming,
+      effectiveFrom: effectiveOf.get(lot.id) ?? null,
       slots: slots
         .filter((slot) => slot.lotId === lot.id)
         .sort((a, b) => compareSlotLabels(a.code, b.code))
@@ -682,26 +958,38 @@ export class YardService {
     }));
   }
 
-  async createLot(user: AuthUser, dto: CreateLotDto): Promise<void> {
-    const code = dto.code.toUpperCase();
-    const taken = await this.prisma.parkingExtra.findUnique({
-      where: { code },
+  // ชื่อลานใช้แทนรหัสลาน (ป้ายช่อง "ชื่อลาน · ช่อง") จึงห้ามซ้ำกับลานที่ยังไม่ถูกลบ และห้ามมีตัวคั่นป้าย
+  private async assertLotNameFree(name: string, exceptId?: number) {
+    if (name.includes(SLOT_LABEL_SEPARATOR.trim())) {
+      throw new ApiException(
+        HttpStatus.BAD_REQUEST,
+        'LOT_NAME_INVALID',
+        'The lot name cannot contain "·"',
+      );
+    }
+    const taken = await this.prisma.parking.findFirst({
+      where: {
+        parkingName: name,
+        ...ACTIVE_LOT,
+        ...(exceptId ? { NOT: { parkingId: exceptId } } : {}),
+      },
+      select: { parkingId: true },
     });
     if (taken) {
       throw new ApiException(
         HttpStatus.CONFLICT,
-        'LOT_CODE_TAKEN',
-        'This lot code is already used',
+        'LOT_NAME_TAKEN',
+        'This lot name is already used',
       );
     }
+  }
+
+  async createLot(user: AuthUser, dto: CreateLotDto): Promise<void> {
+    const name = dto.name.trim();
+    await this.assertLotNameFree(name);
     const lot = await this.prisma.$transaction(async (tx) => {
-      const sortOrder = await tx.parkingExtra.count();
       const created = await tx.parking.create({
-        data: {
-          parkingName: dto.name.trim(),
-          createdBy: user.id,
-          extra: { create: { code, sortOrder } },
-        },
+        data: { parkingName: name, createdBy: user.id },
       });
       await this.layout.createFirstVersion(tx, created.parkingId, user.id);
       return created;
@@ -714,13 +1002,55 @@ export class YardService {
     id: number,
     dto: UpdateLotDto,
   ): Promise<void> {
-    if (dto.isOpen === false)
-      await this.assertNoUpcomingBookings({ lotId: id });
-    await this.prisma.parking.update({
-      where: { parkingId: id },
-      data: { parkingName: dto.name?.trim(), isActive: dto.isOpen },
-    });
+    const name = dto.name?.trim();
+    if (name !== undefined) {
+      await this.assertLotNameFree(name, id);
+      await this.prisma.parking.update({
+        where: { parkingId: id },
+        data: { parkingName: name },
+      });
+    }
+    if (dto.isOpen !== undefined) await this.setLotOpen(user, id, dto.isOpen);
     await this.recordLayoutChange(user, 'LOT_UPDATE', 'parking', id);
+  }
+
+  // ปิดลาน = ทุกช่องในลานได้การควบคุม CLOSED (ParkingSlotControl ของ SA) พร้อมเหตุผลปิดลาน
+  // เปิดลาน = สิ้นสุดเฉพาะการควบคุมที่มาจากการปิดลาน — ช่องที่ปิด/สงวนไว้เองยังคงเดิม
+  private async setLotOpen(
+    user: AuthUser,
+    id: number,
+    open: boolean,
+  ): Promise<void> {
+    const now = new Date();
+    const closedNow = (await closedLotIds(this.prisma, now)).has(id);
+    if (open !== closedNow) return;
+    if (!open) await this.assertNoUpcomingBookings({ lotId: id });
+    await this.prisma.$transaction(async (tx) => {
+      if (open) {
+        await tx.parkingSlotControl.updateMany({
+          where: {
+            slot: { parkingId: id },
+            ...controlInEffect(now),
+            reason: LOT_CLOSED_REASON,
+          },
+          data: { endDateTime: now },
+        });
+        return;
+      }
+      const slots = await tx.parkingSlot.findMany({
+        where: { parkingId: id, ...NOT_DELETED_SLOT },
+        select: { parkingSlotId: true },
+      });
+      await tx.parkingSlotControl.createMany({
+        data: slots.map((slot) => ({
+          parkingSlotId: slot.parkingSlotId,
+          slotStatusCode: 'CLOSED',
+          startDateTime: now,
+          reason: LOT_CLOSED_REASON,
+          createdBy: user.id,
+        })),
+      });
+    });
   }
 
   // บันทึกผังที่แอดมินจัด (null = กลับไปใช้ผังตั้งต้น) พร้อมสร้างช่องใหม่ที่เพิ่มจากหน้าจัดผัง
@@ -735,6 +1065,17 @@ export class YardService {
       select: { parkingId: true },
     });
     if (!lot) throw notFound('Lot not found');
+    const today = todayInBangkok();
+    // ผังมีผลวันนี้ หรือตั้งล่วงหน้า — ย้อนหลังไม่ได้ (การจองที่ผ่านมาอ้างผังเดิม)
+    const effectiveFrom = dto.effectiveFrom ?? today;
+    if (effectiveFrom < today) {
+      throw new ApiException(
+        HttpStatus.UNPROCESSABLE_ENTITY,
+        'LAYOUT_EFFECTIVE_PAST',
+        'A layout cannot start in the past',
+      );
+    }
+    const later = effectiveFrom > today;
     // ช่องใหม่และช่องที่ลบใช้ได้เฉพาะเมื่อมีผัง (กลับไปผังตั้งต้นไม่สร้าง/ไม่ลบช่อง)
     const newSlots =
       dto.layout === null
@@ -747,15 +1088,28 @@ export class YardService {
     );
 
     const { created, deleted } = await this.prisma.$transaction(async (tx) => {
-      const slots = await loadActiveSlots(tx, { parkingId: id });
-      // ลบช่องก่อน: ช่องที่ยังมีการจองค้างอยู่ลบไม่ได้ (ข้อ 6.3) — ทั้งผังไม่ถูกบันทึก บอกเลขช่องใน details
+      // ช่องของผังในวันเริ่มใช้ (ผังที่ตั้งล่วงหน้าอาจต่างจากวันนี้)
+      const slots = slotsOnDates(
+        await loadActiveSlots(tx, { parkingId: id }),
+        await this.layout.layoutIndex(tx),
+        [effectiveFrom],
+      );
+      // เอาช่องออกก่อน: ช่องที่มีการจองตั้งแต่วันเริ่มใช้เอาออกไม่ได้ (ข้อ 6.3) — ทั้งผังไม่ถูกบันทึก บอกเลขช่องใน details
+      // มีผลวันนี้ = ลบช่องจากทะเบียนช่องด้วย; ตั้งล่วงหน้า = ช่องยังใช้ได้จนถึงวันเริ่มใช้ (หายจากผังของเวอร์ชันนั้น)
       const toDelete = slots.filter((slot) => deletedCodes.has(slot.code));
       for (const slot of toDelete) {
-        await this.assertNoUpcomingBookings({ slotId: slot.id }, tx, slot.code);
-        await tx.parkingSlot.update({
-          where: { parkingSlotId: slot.id },
-          data: { isActive: false },
-        });
+        await this.assertNoUpcomingBookings(
+          { slotId: slot.id },
+          tx,
+          slot.code,
+          later ? effectiveFrom : undefined,
+        );
+        if (!later) {
+          await tx.parkingSlot.update({
+            where: { parkingSlotId: slot.id },
+            data: { isActive: false },
+          });
+        }
       }
       let text: string | null = null;
       if (dto.layout !== null) {
@@ -773,9 +1127,16 @@ export class YardService {
       const slotIds: bigint[] = [];
       for (const code of newSlots)
         slotIds.push(await this.addSlot(tx, user, id, code));
-      await tx.parkingExtra.update({
-        where: { parkingId: id },
-        data: { layout: text },
+      // เวอร์ชันผัง (ParkingLayoutVersion.LayoutJson + ParkingLayoutSlot) มีผลตั้งแต่วันเริ่มใช้
+      await this.layout.saveLayout(tx, BigInt(id), user.id, {
+        effectiveFrom,
+        layoutJson: text,
+        slotCodes: [
+          ...slots
+            .filter((slot) => !deletedCodes.has(slot.code))
+            .map((slot) => slot.code),
+          ...newSlots,
+        ],
       });
       return { created: slotIds, deleted: toDelete.map((slot) => slot.id) };
     });
@@ -799,7 +1160,7 @@ export class YardService {
 
   async deleteLot(user: AuthUser, id: number): Promise<void> {
     await this.assertNoUpcomingBookings({ lotId: id });
-    const deletedAt = new Date();
+    // ลบลาน = Parking.Is_Active 0 (เก็บแถวไว้ให้การจองเก่าอ้างถึง) ช่องในลานถูกลบด้วย
     await this.prisma.$transaction(async (tx) => {
       const slots = await tx.parkingSlot.findMany({
         where: { parkingId: id, ...NOT_DELETED_SLOT },
@@ -811,18 +1172,25 @@ export class YardService {
         },
         data: { isActive: false },
       });
-      await tx.parkingExtra.update({
+      await tx.parking.update({
         where: { parkingId: id },
-        data: { deletedAt },
+        data: { isActive: false },
       });
     });
     await this.recordLayoutChange(user, 'LOT_DELETE', 'parking', id);
   }
 
   async createSlot(user: AuthUser, dto: CreateSlotDto): Promise<void> {
-    const slotId = await this.prisma.$transaction((tx) =>
-      this.addSlot(tx, user, dto.lotId, dto.code.toUpperCase()),
-    );
+    const slotId = await this.prisma.$transaction(async (tx) => {
+      const created = await this.addSlot(
+        tx,
+        user,
+        dto.lotId,
+        dto.code.toUpperCase(),
+      );
+      await this.layout.syncLayout(tx, BigInt(dto.lotId), user.id);
+      return created;
+    });
     await this.recordLayoutChange(user, 'SLOT_CREATE', 'parking_slot', slotId);
   }
 
@@ -848,6 +1216,18 @@ export class YardService {
     const created = await tx.parkingSlot.create({
       data: { parkingId: lotId, slot: code, createdBy: user.id },
     });
+    // ลานที่ปิดอยู่: ช่องใหม่ปิดตามลาน (เปิดลานแล้วเปิดพร้อมช่องอื่น)
+    if ((await closedLotIds(tx)).has(lotId)) {
+      await tx.parkingSlotControl.create({
+        data: {
+          parkingSlotId: created.parkingSlotId,
+          slotStatusCode: 'CLOSED',
+          startDateTime: new Date(),
+          reason: LOT_CLOSED_REASON,
+          createdBy: user.id,
+        },
+      });
+    }
     return created.parkingSlotId;
   }
 
@@ -866,8 +1246,13 @@ export class YardService {
     }
     const now = new Date();
     await this.prisma.$transaction(async (tx) => {
+      // สิ้นสุดเฉพาะการควบคุมของช่องนี้เอง — การปิดลานยังมีผลจนกว่าจะเปิดลาน
       await tx.parkingSlotControl.updateMany({
-        where: { parkingSlotId: id, ...controlInEffect(now) },
+        where: {
+          parkingSlotId: id,
+          ...controlInEffect(now),
+          ...SLOT_OWN_CONTROL,
+        },
         data: { endDateTime: now },
       });
       if (dto.baseStatus !== 'OPEN') {
@@ -898,23 +1283,30 @@ export class YardService {
 
   async deleteSlot(user: AuthUser, id: number): Promise<void> {
     await this.assertNoUpcomingBookings({ slotId: id });
-    await this.prisma.parkingSlot.update({
-      where: { parkingSlotId: id },
-      data: { isActive: false },
+    await this.prisma.$transaction(async (tx) => {
+      const slot = await tx.parkingSlot.update({
+        where: { parkingSlotId: id },
+        data: { isActive: false },
+      });
+      await this.layout.syncLayout(tx, slot.parkingId, user.id);
     });
     await this.recordLayoutChange(user, 'SLOT_DELETE', 'parking_slot', id);
   }
 
   // ปิดหรือลบช่องที่ยังมีการจองค้างอยู่ไม่ได้ — ผู้จองชำระเงินไปแล้วและขอคืนไม่ได้ (ข้อ 6.3)
   // client = transaction ของผู้เรียก (ลบช่องพร้อมบันทึกผัง); slotCode = บอกใน details ว่าช่องไหนติดการจอง
+  // from = นับการจองตั้งแต่วันนั้น (ผังที่ตั้งล่วงหน้า); ไม่ส่ง = ตั้งแต่เมื่อวาน (รอบข้ามเที่ยงคืนยังใช้อยู่)
   private async assertNoUpcomingBookings(
     target: { slotId?: number | bigint; lotId?: number },
     client: Prisma.TransactionClient | PrismaService = this.prisma,
     slotCode?: string,
+    from?: string,
   ): Promise<void> {
     const upcoming = await client.bookingDetail.count({
       where: {
-        usageDate: { gte: toDbDate(addDays(todayInBangkok(), -1)) },
+        usageDate: {
+          gte: toDbDate(from ?? addDays(todayInBangkok(), -1)),
+        },
         ...(target.slotId
           ? { parkingSlotId: target.slotId }
           : { slot: { parkingId: target.lotId } }),
@@ -931,7 +1323,7 @@ export class YardService {
     }
   }
 
-  // detail.label = ชื่อที่หน้าประวัติแสดงแทน ID ภายใน (ช่อง "P4-12", ลาน "อาคารจอด 4")
+  // detail.label = ชื่อที่หน้าประวัติแสดงแทน ID ภายใน (ช่อง "อาคารจอด 4 · 12", ลาน "อาคารจอด 4")
   // เก็บตอนบันทึก: ช่องหรือลานที่ถูกลบ/เปลี่ยนชื่อภายหลัง ประวัติยังบอกชื่อ ณ ตอนนั้น
   private async recordLayoutChange(
     user: AuthUser,
@@ -963,13 +1355,8 @@ export class YardService {
     }
     const slot = await this.prisma.parkingSlot.findUnique({
       where: { parkingSlotId: id },
-      select: {
-        slot: true,
-        parking: { select: { extra: { select: { code: true } } } },
-      },
+      select: { slot: true, parking: { select: { parkingName: true } } },
     });
-    if (!slot) return null;
-    const lotCode = slot.parking.extra?.code;
-    return lotCode ? slotLabel(lotCode, slot.slot) : slot.slot;
+    return slot ? slotLabel(slot.parking.parkingName, slot.slot) : null;
   }
 }

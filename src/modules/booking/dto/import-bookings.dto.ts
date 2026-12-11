@@ -1,14 +1,33 @@
 import { ApiProperty, ApiPropertyOptional } from '@nestjs/swagger';
-import { IsNotEmpty, IsOptional, IsString, MaxLength } from 'class-validator';
+import {
+  IsIn,
+  IsInt,
+  IsNotEmpty,
+  IsOptional,
+  IsString,
+  Max,
+  MaxLength,
+  Min,
+} from 'class-validator';
 
-// ไฟล์ CSV ไม่เกิน 200 แถว แถวละไม่ถึง 500 ตัวอักษร
-const CSV_MAX_LENGTH = 100_000;
+// แบบฟอร์มของ SA ไม่เกิน 1,000 แถว (app.setup.ts ตั้งขนาดคำขอไว้ 2 MB)
+const CSV_MAX_LENGTH = 400_000;
 const FILE_NAME_MAX_LENGTH = 200;
+// ใช้แสดงผลเท่านั้น (ImportFile.FileSize) ไม่ได้ใช้ตัดสินอะไร
+const FILE_SIZE_MAX = 50 * 1024 * 1024;
+
+const CUSTOMER_TYPES = ['BUYER', 'GREEN_SHIRT'] as const;
+
+export class ImportFormQueryDto {
+  @ApiProperty({ enum: CUSTOMER_TYPES })
+  @IsIn(CUSTOMER_TYPES)
+  userType: (typeof CUSTOMER_TYPES)[number];
+}
 
 export class ImportBookingsDto {
   @ApiProperty({
     description:
-      'เนื้อหาไฟล์ CSV: phone,labor_card_no,start_date,end_date,start_time,rounds,slots,skip_dates',
+      'เนื้อหาไฟล์เป็น CSV: แบบฟอร์มผู้ซื้อ/แรงงานของ SA (1 แถว = 1 วัน 1 ช่อง 1 รอบ) หรือแบบเดิม',
   })
   @IsString()
   @IsNotEmpty()
@@ -21,4 +40,11 @@ export class ImportBookingsDto {
   @IsString()
   @MaxLength(FILE_NAME_MAX_LENGTH)
   fileName?: string;
+
+  @ApiPropertyOptional({ description: 'ขนาดไฟล์ที่ผู้ใช้เลือก (ไบต์)' })
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(FILE_SIZE_MAX)
+  fileSize?: number;
 }

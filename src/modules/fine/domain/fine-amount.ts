@@ -1,19 +1,17 @@
 const MINUTES_PER_HOUR = 60;
 
-// [ถาม ข้อ 6] สูตรสมมุติจนกว่าจะได้อัตราจริง:
-// ค่าปรับ = จำนวนรอบที่จอดเกิน (ตามชั่วโมงต่อรอบของการจอง เกินไม่ถึงรอบนับเป็น 1 รอบ) × ราคาต่อช่องต่อรอบของการจอง × ตัวคูณค่าปรับ
+// ค่าปรับจอดเกินเวลา = จำนวนรอบที่จอดเกิน (ตามชั่วโมงต่อรอบของการจอง เกินไม่ถึงรอบนับเป็น 1 รอบ) × อัตราค่าปรับต่อรอบ
+// อัตรามาจาก FineRate (OVERTIME, FineAmount = บาทต่อรอบต่อช่อง) — ยืนยันความหมายกับ SA แล้วรอคำตอบ 16 พ.ย. 2569
 export type OvertimeFine = {
   overtimeMinutes: number;
   rounds: number;
-  pricePerSlotRound: number;
-  multiplier: number;
+  ratePerRound: number;
   amount: number;
 };
 
 export function overtimeFine(input: {
   overtimeMinutes: number;
-  pricePerSlotRound: number;
-  multiplier: number;
+  ratePerRound: number;
   roundHours: number;
 }): OvertimeFine {
   const overtimeMinutes = Math.max(0, Math.floor(input.overtimeMinutes));
@@ -24,9 +22,8 @@ export function overtimeFine(input: {
   return {
     overtimeMinutes,
     rounds,
-    pricePerSlotRound: input.pricePerSlotRound,
-    multiplier: input.multiplier,
-    amount: rounds * input.pricePerSlotRound * input.multiplier,
+    ratePerRound: input.ratePerRound,
+    amount: rounds * input.ratePerRound,
   };
 }
 

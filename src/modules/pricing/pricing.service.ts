@@ -32,19 +32,19 @@ export class PricingService {
     const [catalog, logs] = await Promise.all([
       this.layout.catalog(),
       this.prisma.auditLog.findMany({
-        where: { action: 'RATE_CREATE' },
+        where: { actionType: 'RATE_CREATE' },
         orderBy: { id: 'desc' },
       }),
     ]);
     const permitOf = (effectiveFrom: string) => {
       const log = logs.find((item) => {
-        const detail = JSON.parse(item.detail ?? '{}') as {
+        const detail = JSON.parse(item.newValue ?? '{}') as {
           effectiveFrom?: string;
         };
         return detail.effectiveFrom === effectiveFrom;
       });
       if (!log) return { permitRef: '', createdAt: null };
-      const detail = JSON.parse(log.detail ?? '{}') as { permitRef?: string };
+      const detail = JSON.parse(log.newValue ?? '{}') as { permitRef?: string };
       return { permitRef: detail.permitRef ?? '', createdAt: log.createdDate };
     };
     return catalog

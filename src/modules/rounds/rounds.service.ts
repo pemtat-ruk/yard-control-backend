@@ -1,4 +1,5 @@
 import { HttpStatus, Injectable } from '@nestjs/common';
+import type { Prisma } from '@prisma/client';
 import { ApiException } from '../../common/api-exception.js';
 import { nextDocumentNo } from '../../common/document-no.js';
 import {
@@ -34,6 +35,8 @@ export type ScheduleResolver = (serviceDate: string) => RoundSchedule;
 export type RoundConfigList = { configs: RoundConfigView[]; earliest: string };
 
 const HOLDING = { bookingStatus: 'A' };
+// รอการนำเข้าไฟล์ที่กำลังบันทึกอยู่ได้นานกว่า 5 วินาที (ค่าตั้งต้นของ Prisma)
+const CHANGE_TRANSACTION = { maxWait: 10_000, timeout: 30_000 };
 
 // ตารางรอบของแต่ละวันบริการ (ข้อ 3.2) — เก็บใน BookingRound เป็นชุดตาม RoundNo
 @Injectable()
@@ -44,13 +47,17 @@ export class RoundsService {
     private readonly layout: LayoutService,
   ) {}
 
-  async resolver(): Promise<ScheduleResolver> {
-    const catalog = await this.layout.catalog();
+  async resolver(
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<ScheduleResolver> {
+    const catalog = await this.layout.catalog(client);
     return (serviceDate) => catalog.scheduleFor(serviceDate);
   }
 
-  async list(): Promise<RoundConfigView[]> {
-    const catalog = await this.layout.catalog();
+  async list(
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<RoundConfigView[]> {
+    const catalog = await this.layout.catalog(client);
     return [...catalog.roundSets].reverse().map((set) => ({
       id: Number(set.roundIds[0]),
       effectiveFrom: set.effectiveFrom,
@@ -60,10 +67,13 @@ export class RoundsService {
     }));
   }
 
-  async listWithEarliest(now: Date = new Date()): Promise<RoundConfigList> {
+  async listWithEarliest(
+    now: Date = new Date(),
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<RoundConfigList> {
     const [configs, last] = await Promise.all([
-      this.list(),
-      this.prisma.bookingDetail.findFirst({
+      this.list(client),
+      client.bookingDetail.findFirst({
         where: { booking: HOLDING },
         orderBy: { usageDate: 'desc' },
         select: { usageDate: true },
@@ -93,9 +103,10 @@ export class RoundsService {
         'Round schedule is not allowed',
       );
     }
-    await this.assertNoBookingAffected(dto, now);
     const effectiveDate = toDbDate(dto.effectiveFrom);
     const roundNo = await this.prisma.$transaction(async (tx) => {
+      await this.layout.lockRoundsForChange(tx);
+      await this.assertNoBookingAffected(tx, dto, now);
       await tx.bookingRound.updateMany({
         where: { effectiveDate, isActive: true },
         data: { isActive: false },
@@ -109,13 +120,8 @@ export class RoundsService {
           createBy: user.id,
         })),
       });
-      await this.layout.applyChange(
-        tx,
-        { effectiveFrom: dto.effectiveFrom, roundNo },
-        user.id,
-      );
       return roundNo;
-    });
+    }, CHANGE_TRANSACTION);
     await this.audit.record({
       actor: user.id,
       action: 'ROUND_CONFIG_SET',
@@ -130,7 +136,8 @@ export class RoundsService {
     return this.listWithEarliest(now);
   }
 
-  // ยกเลิกชุดรอบที่ยังไม่ถึงช่วงจองได้ (ยังไม่มีใครจองตามชุดนั้น) — เวอร์ชันผังกลับไปใช้ชุดก่อนหน้า
+  // ยกเลิกชุดรอบที่ยังไม่ถึงช่วงจองและยังไม่มีการจองใช้ — วันนั้นกลับไปใช้ชุดก่อนหน้า
+  // (ไฟล์นำเข้าจองยาวข้ามวันที่ตารางเปลี่ยนได้ ชุดที่ยังไม่ถึงช่วงจองจึงอาจมีการจองแล้ว)
   async remove(
     user: AuthUser,
     id: number,
@@ -155,19 +162,23 @@ export class RoundsService {
       );
     }
     await this.prisma.$transaction(async (tx) => {
+      await this.layout.lockRoundsForChange(tx);
+      const used = await tx.bookingDetail.count({
+        where: { round: { roundNo: first.roundNo }, booking: HOLDING },
+      });
+      if (used > 0) {
+        throw new ApiException(
+          HttpStatus.CONFLICT,
+          'ROUND_CONFIG_IN_USE',
+          'Bookings already use this schedule',
+        );
+      }
+      // ชุดรอบอยู่ใน BookingRound อย่างเดียว: ปิดชุดนี้ = วันนั้นกลับไปใช้ชุดก่อนหน้าเอง
       await tx.bookingRound.updateMany({
         where: { roundNo: first.roundNo },
         data: { isActive: false },
       });
-      const catalog = await this.layout.catalog(tx);
-      const previous = catalog.roundSetOn(addDays(effectiveFrom, -1));
-      if (previous) {
-        await tx.parkingLayoutVersion.updateMany({
-          where: { roundNo: first.roundNo },
-          data: { roundNo: previous.roundNo },
-        });
-      }
-    });
+    }, CHANGE_TRANSACTION);
     await this.audit.record({
       actor: user.id,
       action: 'ROUND_CONFIG_DELETE',
@@ -180,20 +191,21 @@ export class RoundsService {
   // กันเหนียว: มีการจองที่ใช้วันมีผลแล้ว (เช่น รอบล้นข้ามเที่ยงคืนจากวันก่อน) หรือช่วงใช้งานของวันก่อนหน้า
   // ทับเวลาเริ่มของตารางใหม่ — เปลี่ยนแล้วการจองนั้นจะผิด จึงไม่ยอม
   private async assertNoBookingAffected(
+    tx: Prisma.TransactionClient,
     dto: CreateRoundConfigDto,
     now: Date,
   ): Promise<void> {
-    const { earliest } = await this.listWithEarliest(now);
-    const resolve = await this.resolver();
+    const { earliest } = await this.listWithEarliest(now, tx);
+    const resolve = await this.resolver(tx);
     const dayBefore = addDays(dto.effectiveFrom, -1);
     const [spilled, before] = await Promise.all([
-      this.prisma.bookingDetail.count({
+      tx.bookingDetail.count({
         where: {
           usageDate: { gte: toDbDate(dto.effectiveFrom) },
           booking: HOLDING,
         },
       }),
-      this.prisma.bookingDetail.findMany({
+      tx.bookingDetail.findMany({
         where: { usageDate: toDbDate(dayBefore), booking: HOLDING },
         select: { round: { select: { roundSequence: true } } },
       }),

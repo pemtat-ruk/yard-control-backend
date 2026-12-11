@@ -12,7 +12,7 @@ services:
     # --include=dev: NODE_ENV=production ทำให้ npm ข้าม devDependencies ซึ่งมีเครื่องมือ build (Nest CLI, TypeScript)
     buildCommand: npm ci --include=dev && npm run build
     # migrate ตอนเริ่มแอป: แบบฟรีไม่มี Pre-Deploy Command และตอนนี้ต่อฐานข้อมูลได้แน่นอน; รันซ้ำได้ ไม่มีอะไรเปลี่ยนถ้าไม่มี migration ใหม่
-    # seed (ลานจอด, พนักงาน + ลูกค้าทดสอบ, ราคา) รันซ้ำได้ทุกครั้ง — สร้างเฉพาะที่ยังไม่มี; รหัสผ่านพนักงานตั้งกลับเป็นค่าทดสอบ
+    # seed (ลานจอด, ราคา) รันซ้ำได้ทุกครั้ง — สร้างเฉพาะที่ยังไม่มี; DEMO_MODE=true เพิ่มพนักงาน + ลูกค้าทดสอบ และตั้งรหัสผ่านกลับเป็นค่าทดสอบ
     startCommand: npx prisma migrate deploy && node dist/seed.js && npm run start:prod
     healthCheckPath: /api/v1/health
     envVars:
@@ -33,6 +33,7 @@ services:
         value: "1"
       - key: RUN_JOBS
         value: "true"
+      # CRM จำลองใช้ใน production ไม่ได้: backend จะไม่เริ่มทำงานจนกว่าจะตั้ง DEMO_MODE=true (เว็บเดโมเท่านั้น) หรือใช้ CRM จริง (README)
       - key: CRM_MODE
         value: mock
       - key: PAYMENT_GATEWAY_MODE
@@ -53,9 +54,6 @@ services:
     envVars:
       - key: NODE_VERSION
         value: "24"
-      # เบราว์เซอร์เรียก API ผ่านเว็บนี้ แล้ว Next ส่งต่อไป BACKEND_URL — session cookie จึงเป็นของโดเมนเดียวกัน
-      - key: NEXT_PUBLIC_API_URL
-        value: /api/v1
       # URL ของ backend เช่น https://ycs-backend.onrender.com (ไม่มี /api/v1) — ใช้ตอน build จึงต้องตั้งก่อน deploy
       - key: BACKEND_URL
         sync: false

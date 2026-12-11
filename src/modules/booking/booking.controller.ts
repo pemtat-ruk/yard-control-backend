@@ -9,6 +9,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { LogFailure } from '../../common/error-log.interceptor.js';
 import {
   CurrentUser,
   Public,
@@ -17,6 +18,7 @@ import {
 import type { AuthUser } from '../auth/auth.types.js';
 import {
   BookingService,
+  type BookingExport,
   type BookingQuote,
   type BookingSchedule,
   type BookingView,
@@ -55,6 +57,13 @@ export class BookingController {
     return this.bookingService.quote(dto);
   }
 
+  @LogFailure({
+    module: 'BOOKING',
+    functionName: 'CreateBooking',
+    code: 'BOOKING_FAILED',
+    message: 'ระบบสร้างรายการจองไม่สำเร็จ',
+    referenceType: 'BOOKING',
+  })
   @PublishesSlots()
   @Post('bookings')
   @RequirePermission('BOOKING_CREATE_SELF', 'BOOKING_CREATE_ON_BEHALF')
@@ -85,8 +94,19 @@ export class BookingController {
   count(
     @CurrentUser() user: AuthUser,
     @Query() query: BookingFilterQueryDto,
-  ): Promise<{ total: number }> {
+  ): Promise<{ total: number; cancelled: number }> {
     return this.bookingService.count(user, query);
+  }
+
+  // ต้องอยู่ก่อน bookings/:id เช่นเดียวกับ count
+  @Get('bookings/export')
+  @RequirePermission('BOOKING_EXPORT')
+  @ApiOperation({ summary: 'การจองที่ตรงตัวกรองสำหรับส่งออก' })
+  export(
+    @CurrentUser() user: AuthUser,
+    @Query() query: BookingFilterQueryDto,
+  ): Promise<BookingExport> {
+    return this.bookingService.export(user, query);
   }
 
   // ต้องอยู่ก่อน bookings/:id ไม่เช่นนั้น "schedule" จะถูกอ่านเป็น id
@@ -107,6 +127,13 @@ export class BookingController {
     return this.bookingService.get(user, id);
   }
 
+  @LogFailure({
+    module: 'PAYMENT',
+    functionName: 'CreatePayment',
+    code: 'PAYMENT_FAILED',
+    message: 'ระบบสร้างรายการชำระเงินไม่สำเร็จ',
+    referenceType: 'BOOKING',
+  })
   @Post('bookings/:id/pay-days')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'ชำระค่าบริการรายวันของการจองแบบวันต่อวัน' })

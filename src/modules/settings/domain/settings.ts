@@ -1,41 +1,34 @@
 // ข้อ 2 ฟังก์ชันตั้งค่าระบบ (ฝ่าย IT) และข้อ 7 รหัสเริ่มต้นของธุรกรรม
 // ค่าที่ยังไม่เคยบันทึกในฐานข้อมูลใช้ค่าตั้งต้นจาก env
 export type Settings = {
+  // รหัสนำหน้าธุรกรรม: ตั้งที่เซิร์ฟเวอร์ (env TRANSACTION_PREFIX) — DDL ของ SA ไม่มีตารางเก็บข้อความตั้งค่า
   transactionPrefix: string;
   qrTtlMinutes: number;
   finePaymentDays: number;
   notifyBeforeMinutes: number;
-  // ตัวคูณของสูตรค่าปรับจอดเกินเวลา (modules/fine/domain/fine-amount.ts)
-  fineMultiplier: number;
+  // อัตราค่าปรับจอดเกินเวลา (บาทต่อรอบที่เกินต่อช่อง) = FineRate (OVERTIME) ที่ใช้อยู่
+  fineRatePerRound: number;
 };
 
-export type SettingKey = keyof Settings;
+// ค่าที่แก้ได้จากหน้าตั้งค่า (ตัวเลขทั้งหมด)
+export type SettingKey = Exclude<keyof Settings, 'transactionPrefix'>;
 
 export const SETTING_KEYS: SettingKey[] = [
-  'transactionPrefix',
   'qrTtlMinutes',
   'finePaymentDays',
   'notifyBeforeMinutes',
-  'fineMultiplier',
+  'fineRatePerRound',
 ];
 
-// รหัสนำหน้าเลขธุรกรรม: ตัวอักษรอังกฤษพิมพ์ใหญ่หรือตัวเลข 2–10 ตัว (เลขธุรกรรมเก็บได้ 50 ตัว)
-export const TRANSACTION_PREFIX_PATTERN = /^[A-Z0-9]{2,10}$/;
-
-// ช่วงค่าที่ยอมรับของค่าที่เป็นตัวเลข
-export const NUMBER_LIMITS: Record<
-  Exclude<SettingKey, 'transactionPrefix'>,
-  { min: number; max: number }
-> = {
+// ช่วงค่าที่ยอมรับ
+export const NUMBER_LIMITS: Record<SettingKey, { min: number; max: number }> = {
   qrTtlMinutes: { min: 1, max: 60 },
   finePaymentDays: { min: 1, max: 90 },
   notifyBeforeMinutes: { min: 1, max: 120 },
-  fineMultiplier: { min: 1, max: 10 },
+  fineRatePerRound: { min: 1, max: 100000 },
 };
 
 function isValid(key: SettingKey, value: string): boolean {
-  if (key === 'transactionPrefix')
-    return TRANSACTION_PREFIX_PATTERN.test(value);
   const number = Number(value);
   const { min, max } = NUMBER_LIMITS[key];
   return Number.isInteger(number) && number >= min && number <= max;
@@ -50,9 +43,7 @@ export function mergeSettings(
   for (const { key, value } of rows) {
     if (!SETTING_KEYS.includes(key as SettingKey)) continue;
     const settingKey = key as SettingKey;
-    if (!isValid(settingKey, value)) continue;
-    if (settingKey === 'transactionPrefix') merged.transactionPrefix = value;
-    else merged[settingKey] = Number(value);
+    if (isValid(settingKey, value)) merged[settingKey] = Number(value);
   }
   return merged;
 }

@@ -8,8 +8,9 @@ export type ScheduleInput = {
   roundCount: number;
   pricePerSlotRound: number;
   plan: PaymentPlan;
-  // เวลาที่ทำรายการ — วันที่เลยกำหนดชำระไปแล้วจะถูกรวมเข้ายอดชำระทันที
-  now?: Date;
+  // วันที่ครบกำหนดภายในเวลานี้ (หมดเวลาถือช่อง) ถูกรวมเข้ายอดชำระทันที
+  // ไม่เช่นนั้นจองใกล้เที่ยงคืนแล้วชำระทัน วันแรกก็เลยกำหนดและทั้งใบถูกยกเลิก
+  payNowUntil?: Date;
 };
 
 export type Installment = {
@@ -23,7 +24,8 @@ export type Installment = {
 // FULL  : ชำระเต็มจำนวนทันที
 // DAILY : ชำระ 1 วันทันที (หักเป็นค่าบริการวันสุดท้าย) ส่วนวันที่เหลือชำระภายในเที่ยงคืนก่อนวันใช้งานจริง
 export function buildPaymentSchedule(input: ScheduleInput): Installment[] {
-  const { dates, slotCount, roundCount, pricePerSlotRound, plan, now } = input;
+  const { dates, slotCount, roundCount, pricePerSlotRound, plan, payNowUntil } =
+    input;
   if (dates.length === 0) {
     throw new Error('Booking must cover at least one day');
   }
@@ -48,7 +50,7 @@ export function buildPaymentSchedule(input: ScheduleInput): Installment[] {
   // [ถาม ข้อ 12] วันที่กำหนดชำระ (เที่ยงคืนก่อนวันใช้งาน) ผ่านไปแล้วตอนจอง เช่น จองวันนี้เริ่มวันนี้
   // ตีความว่าต้องชำระพร้อมกันตอนจอง ไม่เช่นนั้นการจองจะถูกยกเลิกทันทีที่สร้าง
   const isOverdue = (dueAt: Date) =>
-    now !== undefined && dueAt.getTime() <= now.getTime();
+    payNowUntil !== undefined && dueAt.getTime() <= payNowUntil.getTime();
   const payNowDates = [
     ...earlier.filter((day) => isOverdue(day.dueAt)).map((day) => day.date),
     lastDate,

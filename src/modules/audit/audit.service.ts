@@ -38,22 +38,47 @@ export function parseAuditDetail(text: string | null): Prisma.JsonValue {
   return text === null ? null : (JSON.parse(text) as Prisma.JsonValue);
 }
 
-// [เรา] บันทึกการกระทำที่ต้องตรวจย้อนหลังได้ (login, จองแทน, เปลี่ยนผัง, เปลี่ยนราคา, ค่าปรับ, ให้สิทธิ์)
+// TransID ของ SA ยาวได้ 20 ตัว (เลขที่การจอง 14 ตัว, รหัสอื่นสั้นกว่า)
+const TRANS_ID_MAX = 20;
+const ACTION_SUCCESS = 'SUCCESS';
+
+// บันทึกการกระทำที่ต้องตรวจย้อนหลังได้ (login, จองแทน, เปลี่ยนผัง, เปลี่ยนราคา, ค่าปรับ, ให้สิทธิ์)
+// ลงตาราง AuditLog ตาม DDL ของ SA (25 พ.ย. 2569): การกระทำ = ActionType, หมวด = ModuleName,
+// เลขอ้างอิง = TransID, รายละเอียด (JSON) = NewValue — API ที่หน้าเว็บอ่านยังเป็นรูปเดิม
 // ห้ามใส่รหัสผ่าน เบอร์โทร หรือหมายเลขบัตรแรงงานใน detail
 @Injectable()
 export class AuditService {
   constructor(private readonly prisma: PrismaService) {}
 
-  async record(entry: AuditEntry): Promise<void> {
-    await this.prisma.auditLog.create({
+  // client: บันทึกใน transaction เดียวกับงานนั้น (งานไม่สำเร็จ = ไม่มีประวัติ)
+  async record(
+    entry: AuditEntry,
+    client: Prisma.TransactionClient = this.prisma,
+  ): Promise<void> {
+    await client.auditLog.create({
       data: {
-        actorCode: entry.actor,
-        action: entry.action,
-        entity: entry.entity,
-        entityId: entry.entityId?.toString(),
-        detail: entry.detail && JSON.stringify(entry.detail),
+        userId: entry.actor,
+        userType: await this.userTypeOf(entry.actor, client),
+        actionType: entry.action,
+        moduleName: entry.entity,
+        transId: entry.entityId?.toString().slice(0, TRANS_ID_MAX),
+        newValue: entry.detail && JSON.stringify(entry.detail),
+        actionStatus: ACTION_SUCCESS,
       },
     });
+  }
+
+  // ผู้ทำรายการเป็นลูกค้า (CusId) หรือพนักงาน (EmpCode) — ว่าง = ระบบทำเอง
+  private async userTypeOf(
+    actor: string | null,
+    client: Prisma.TransactionClient,
+  ): Promise<string> {
+    if (actor === null) return 'SYSTEM';
+    const customer = await client.cRMCustomer.findFirst({
+      where: { cusId: actor },
+      select: { id: true },
+    });
+    return customer ? 'CUSTOMER' : 'EMPLOYEE';
   }
 
   // ใหม่สุดก่อน หน้าละ PAGE_SIZE รายการ (หน้า 1 = ใหม่สุด) พร้อมจำนวนทั้งหมดสำหรับเลขหน้า
@@ -64,7 +89,7 @@ export class AuditService {
       return { items: [], total: 0, page, pageSize: PAGE_SIZE };
     }
     const where: Prisma.AuditLogWhereInput = {
-      ...(query.action ? { action: query.action } : {}),
+      ...(query.action ? { actionType: query.action } : {}),
       ...(query.from || query.to
         ? {
             createdDate: {
@@ -73,7 +98,7 @@ export class AuditService {
             },
           }
         : {}),
-      ...(actorCodes ? { actorCode: { in: actorCodes } } : {}),
+      ...(actorCodes ? { userId: { in: actorCodes } } : {}),
     };
     const [rows, total] = await Promise.all([
       this.prisma.auditLog.findMany({
@@ -86,21 +111,21 @@ export class AuditService {
     ]);
     const people = await loadPeople(
       this.prisma,
-      rows.map((row) => row.actorCode),
+      rows.map((row) => row.userId),
     );
     const items = rows.map((row) => ({
-      id: row.id,
-      createdAt: row.createdDate.toISOString(),
-      action: row.action,
-      entity: row.entity,
-      entityId: row.entityId,
-      actor: row.actorCode
-        ? (people.get(row.actorCode) ?? {
-            name: row.actorCode,
+      id: Number(row.id),
+      createdAt: (row.createdDate ?? new Date(0)).toISOString(),
+      action: row.actionType ?? '',
+      entity: row.moduleName ?? '',
+      entityId: row.transId,
+      actor: row.userId
+        ? (people.get(row.userId) ?? {
+            name: row.userId,
             employeeCode: null,
           })
         : null,
-      detail: parseAuditDetail(row.detail),
+      detail: parseAuditDetail(row.newValue),
     }));
     return { items, total, page, pageSize: PAGE_SIZE };
   }

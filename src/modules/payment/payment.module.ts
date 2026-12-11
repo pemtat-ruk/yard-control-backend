@@ -1,14 +1,25 @@
 import { Module } from '@nestjs/common';
-import { MockPaymentGateway, PaymentGateway } from './payment-gateway.js';
+import { env } from '../../config/env.js';
+import {
+  KbankQrGateway,
+  MockPaymentGateway,
+  PaymentGateway,
+} from './payment-gateway.js';
+import { PaymentCallbackController } from './payment-callback.controller.js';
 import { PaymentController } from './payment.controller.js';
 import { PaymentService } from './payment.service.js';
 
 @Module({
-  controllers: [PaymentController],
+  controllers: [PaymentController, PaymentCallbackController],
   providers: [
     PaymentService,
-    // env.paymentGatewayMode มีแค่ 'mock' — เพิ่มตัวเชื่อมจริงแล้วเลือกตาม mode ที่นี่
-    { provide: PaymentGateway, useClass: MockPaymentGateway },
+    {
+      provide: PaymentGateway,
+      useClass:
+        env.paymentGatewayMode === 'kbank'
+          ? KbankQrGateway
+          : MockPaymentGateway,
+    },
   ],
   exports: [PaymentService],
 })

@@ -47,7 +47,7 @@ describe('daily plan booked on the day it starts', () => {
       pricePerSlotRound: 100,
       plan: 'DAILY',
       // 08:00 ของวันที่ 1 ก.ย. ตามเวลาไทย
-      now: new Date('2026-09-01T01:00:00Z'),
+      payNowUntil: new Date('2026-09-01T01:00:00Z'),
     });
     expect(schedule[0]).toEqual({
       coversDates: ['2026-09-01', '2026-09-05'],

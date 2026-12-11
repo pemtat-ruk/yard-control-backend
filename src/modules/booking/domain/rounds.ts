@@ -167,11 +167,13 @@ export function classifyBooking(request: BookingRequest): BookingType {
 
 // now: ส่งมาเมื่อต้องกันการจองช่วงเวลาของวันนี้ที่จบไปแล้ว
 // scheduleFor: ตารางรอบของแต่ละวันบริการ — การจองหนึ่งรายการใช้ตารางของวันแรกตลอด จึงห้ามคร่อมวันที่ตารางเปลี่ยน
+// firstDate: วันแรกที่ใช้นับการจองล่วงหน้า (นำเข้าไฟล์แยกใบจองตรงวันที่ตารางรอบเปลี่ยน ใบหลังนับจากวันแรกของใบแรก)
 export function validateBookingRequest(
   request: BookingRequest,
   today: string,
   scheduleFor: (serviceDate: string) => RoundSchedule,
   now?: Date,
+  firstDate: string = request.startDate,
 ): BookingRuleError[] {
   const errors: BookingRuleError[] = [];
   const { startDate, endDate, startRound, roundCount } = request;
@@ -200,7 +202,7 @@ export function validateBookingRequest(
   if (skipDates.some((date) => !(date > startDate && date < endDate))) {
     errors.push('SKIP_DATE_INVALID');
   }
-  const advance = diffDays(today, startDate);
+  const advance = diffDays(today, firstDate);
   if (advance < 0) {
     errors.push('START_IN_PAST');
   } else if (advance > MAX_ADVANCE_DAYS) {
@@ -218,7 +220,7 @@ export function validateBookingRequest(
   return errors;
 }
 
-const sameSchedule = (a: RoundSchedule, b: RoundSchedule) =>
+export const sameSchedule = (a: RoundSchedule, b: RoundSchedule) =>
   a.firstHour === b.firstHour && a.roundHours === b.roundHours;
 
 // คร่อมวันที่ตารางรอบเปลี่ยน: วันในช่วงจอง (รวมวันถัดจากวันสุดท้าย ที่รอบล้นข้ามเที่ยงคืนไปถึง) ใช้ตารางต่างจากวันแรก

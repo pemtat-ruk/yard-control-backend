@@ -3,13 +3,16 @@ import { todayInBangkok } from './service-date.js';
 
 const RUNNING_DIGITS = 4;
 
-// เลขที่เอกสารแบบ SA: Prefix + ปี ค.ศ.-เดือน-เลขรัน 4 หลัก เช่น BK2026-11-0001, R2026-11-0001, F2026-11-0001 (ค่าปรับ)
+// เลขที่เอกสารแบบ SA: Prefix + ปี ค.ศ.-เดือน-เลขรัน เช่น BK2026-11-0001, R2026-11-0001, F2026-11-0001 (ค่าปรับ),
+// I2026-11-0001 (ไฟล์นำเข้า — Data Dictionary เขียน F ซึ่งซ้ำกับค่าปรับ จึงใช้ I; ImportFileNo ยาว 13 ตัวพอดี),
+// YCS2026-11-000001 (เลขที่ธุรกรรม — prefix จาก Transaction Prefix Code, รัน 6 หลัก)
 // รันใหม่ทุกเดือนตาม DocumentRunnings — ต้องเรียกใน transaction ล็อกแถวไว้ กันสองคำขอได้เลขเดียวกัน
 export async function nextDocumentNo(
   tx: Prisma.TransactionClient,
-  prefix: 'BK' | 'R' | 'F',
+  prefix: string,
   createdBy: string,
   now: Date = new Date(),
+  digits: number = RUNNING_DIGITS,
 ): Promise<string> {
   const [year, month] = todayInBangkok(now).split('-');
   const rows = await tx.$queryRaw<{ RunningID: bigint; LastNumber: number }[]>`
@@ -28,5 +31,5 @@ export async function nextDocumentNo(
       data: { lastNumber: number },
     });
   }
-  return `${prefix}${year}-${month}-${String(number).padStart(RUNNING_DIGITS, '0')}`;
+  return `${prefix}${year}-${month}-${String(number).padStart(digits, '0')}`;
 }

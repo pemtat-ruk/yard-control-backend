@@ -9,6 +9,8 @@ import { ResponseInterceptor } from './common/response.interceptor.js';
 import { env } from './config/env.js';
 
 export const API_PREFIX = 'api/v1';
+// ไฟล์นำเข้าการจอง 1,000 แถวใหญ่กว่าเพดาน 100 KB ของ Express (ไฟล์ยาวเกินจริงถูกตัดที่ ImportBookingsDto)
+const JSON_BODY_LIMIT = '2mb';
 
 function toValidationException(errors: ValidationError[]): ApiException {
   const details = errors.flatMap((error) =>
@@ -28,6 +30,7 @@ export function configureApp(app: NestExpressApplication): void {
   app.set('trust proxy', env.trustProxyHops);
   // security header มาตรฐาน: nosniff, HSTS, CSP, กัน clickjacking ฯลฯ
   app.use(helmet());
+  app.useBodyParser('json', { limit: JSON_BODY_LIMIT });
   app.setGlobalPrefix(API_PREFIX);
   app.enableCors({
     origin: env.webOrigins,

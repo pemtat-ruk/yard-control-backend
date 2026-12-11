@@ -1,4 +1,4 @@
-import { slotFromDb } from './yard-store.js';
+import { controlInEffect, SLOT_OWN_CONTROL, slotFromDb } from './yard-store.js';
 
 describe('slot rows from the database', () => {
   const lot = {
@@ -30,5 +30,17 @@ describe('slot rows from the database', () => {
     expect(slotFromDb({ ...row, controls: [] }, lot)).toMatchObject({
       baseStatus: 'OPEN',
     });
+  });
+});
+
+describe('slot control filters', () => {
+  it('keep the end-time condition when they are combined', () => {
+    const now = new Date('2026-11-30T03:00:00Z');
+    const where = { ...controlInEffect(now), ...SLOT_OWN_CONTROL };
+    expect(where.OR).toEqual([
+      { endDateTime: null },
+      { endDateTime: { gt: now } },
+    ]);
+    expect(where.AND).toEqual(SLOT_OWN_CONTROL.AND);
   });
 });

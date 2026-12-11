@@ -21,9 +21,11 @@ describe('API (e2e)', () => {
         parkingLayoutVersion: { findMany: () => Promise.resolve([]) },
         bookingPolicy: { findMany: () => Promise.resolve([]) },
         notificationSetting: { findFirst: () => Promise.resolve(null) },
+        fineRate: { findFirst: () => Promise.resolve(null) },
         systemSetting: { findUnique: () => Promise.resolve(null) },
         employeeView: { findUnique: () => Promise.resolve(null) },
         cRMCustomer: { findUnique: () => Promise.resolve(null) },
+        auditLog: { findMany: () => Promise.resolve([]) },
       })
       .compile();
     app = moduleRef.createNestApplication<NestExpressApplication>();
@@ -190,6 +192,18 @@ describe('API (e2e)', () => {
     }
   });
 
+  it('requires sign-in to record slot results', async () => {
+    for (const path of [
+      '/yard/inspections',
+      '/yard/slots/1/other-vehicle-left',
+    ]) {
+      const response = await request(app.getHttpServer())
+        .post(`/api/v1${path}`)
+        .expect(401);
+      expect(response.body.error.code).toBe('AUTH_REQUIRED');
+    }
+  });
+
   it('ignores a session cookie that was not signed by the server', async () => {
     const response = await request(app.getHttpServer())
       .get('/api/v1/auth/me')
@@ -227,6 +241,29 @@ describe('API (e2e)', () => {
     const response = await request(app.getHttpServer())
       .post('/api/v1/auth/customers/verify')
       .send({ userType: 'BUYER', phone: '0800000001' })
+      .expect(401);
+    expect(response.body.error.code).toBe('AUTH_REQUIRED');
+  });
+
+  it.each([
+    ['post', 'auth/customers/C00001/verify'],
+    ['get', 'blacklist'],
+    ['post', 'blacklist/release'],
+    ['post', 'blacklist/block'],
+    ['get', 'bookings/export'],
+    ['get', 'bookings/import/form?userType=BUYER'],
+    ['get', 'fines/export'],
+    ['get', 'reports/fines'],
+    ['get', 'users/role-matrix'],
+    ['put', 'users/roles/1/permissions'],
+    ['get', 'customer-accounts'],
+    ['get', 'customer-accounts/export'],
+    ['post', 'customer-accounts/C00001/sync'],
+    ['post', 'customer-accounts/C00001/activate'],
+    ['delete', 'customer-accounts/C00001'],
+  ] as const)('requires sign-in for %s /%s', async (method, path) => {
+    const response = await request(app.getHttpServer())
+      [method](`/api/v1/${path}`)
       .expect(401);
     expect(response.body.error.code).toBe('AUTH_REQUIRED');
   });

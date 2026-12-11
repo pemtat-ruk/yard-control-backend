@@ -7,7 +7,7 @@ import { env } from '../config/env.js';
 @Injectable()
 export class PrismaService extends PrismaClient implements OnModuleDestroy {
   constructor() {
-    super({ adapter: new PrismaMssql(env.databaseUrl) });
+    super({ adapter: new PrismaMssql(env.databaseUrl ?? '') });
   }
 
   async onModuleDestroy(): Promise<void> {

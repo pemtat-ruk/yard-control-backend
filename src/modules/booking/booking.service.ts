@@ -9,33 +9,52 @@ import {
 } from '../../common/service-date.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
 import { AuditService } from '../audit/audit.service.js';
+import { AuthService } from '../auth/auth.service.js';
 import type { AuthUser } from '../auth/auth.types.js';
 import { customerName, userTypeOf } from '../auth/domain/customer.js';
-import { hasPermission, type UserType } from '../auth/domain/permissions.js';
+import {
+  hasPermission,
+  type Permission,
+  type UserType,
+} from '../auth/domain/permissions.js';
+import { canAccessRecord } from '../auth/domain/record-access.js';
+import { BLOCKING_FINE } from '../fine/blocking-fine.js';
 import { LayoutService, type Catalog } from '../layout/layout.service.js';
-import { toDueColumns } from '../payment/domain/due.js';
+import { holdUntil, qrExpiresAt } from '../payment/domain/deadline.js';
+import {
+  earliestDue,
+  firstDueDates,
+  fromDueColumns,
+  toDueColumns,
+} from '../payment/domain/due.js';
 import {
   buildPaymentSchedule,
   type Installment,
   type PaymentPlan,
 } from '../payment/domain/schedule.js';
+import { blockedByOtherVehicle } from '../inspection/other-vehicle.js';
 import { PaymentService } from '../payment/payment.service.js';
 import {
   RoundsService,
   type ScheduleResolver,
 } from '../rounds/rounds.service.js';
 import { SettingsService } from '../settings/settings.service.js';
+import { requestWindows } from '../yard/domain/other-vehicle.js';
 import { parseSlotLabel, sortedLabels } from '../yard/domain/slot-label.js';
 import { isBookableBy, resolveStatus } from '../yard/domain/slot-status.js';
 import {
   loadActiveSlots,
+  slotsOnDates,
   loadBookingUsages,
   loadOccupancies,
+  lockSlot,
   type SlotRow,
 } from '../yard/yard-store.js';
 import { continuesInNextRound } from './booking-continuation.js';
+import { lockBooking } from './booking-lock.js';
 import {
   BOOKING_INCLUDE,
+  paymentsOf,
   scheduleDate,
   toBookingView,
   type BookingRecord,
@@ -43,11 +62,11 @@ import {
 } from './booking-record.js';
 import {
   BOOKING_ACTIVE,
+  BOOKING_CANCELLED,
   BOOKING_TYPE_CODE,
   bookingNoFragments,
   bookingNoOfTicket,
   CONFIRMED_BOOKING,
-  isConfirmed,
   PAY_PAID,
   PAY_WAITING,
   PAYMENT_TYPE_CODE,
@@ -132,18 +151,22 @@ export type CustomerView = {
   userType: UserType;
 };
 
-const MS_PER_MINUTE = 60 * 1000;
 // รายการจองทีละหน้า (โหลดต่อด้วย before)
 export const BOOKING_PAGE_SIZE = 50;
+const EXPORT_LIMIT = 1000;
+// เมนูรายการรอชำระเงินเปิดการจองที่ต้องชำระได้ แม้ไม่มีสิทธิ์เมนูรายการจอง
+const PENDING_PERMISSIONS: Permission[] = ['PAYMENT_VIEW', 'PAYMENT_PAY'];
 const CUSTOMER_SEARCH_LIMIT = 20;
 
-// คำค้นช่องจอด: รหัสเต็ม "P5-12" ค้นในลาน P5 เท่านั้น; คำค้นอื่นค้นรหัสช่องของทุกลาน
+export type BookingExport = { items: BookingView[]; truncated: boolean };
+
+// คำค้นช่องจอด: ป้ายเต็ม "อาคารจอด 5 · 12" ค้นในลานนั้นเท่านั้น; คำค้นอื่นค้นรหัสช่องของทุกลาน
 // ไม่สนตัวพิมพ์เล็ก/ใหญ่ตาม collation ของฐานข้อมูล (Thai_CI_AS)
 function slotKeywordFilter(keyword: string): Prisma.ParkingSlotWhereInput {
   const parsed = parseSlotLabel(keyword);
   const slot = { contains: parsed?.code ?? keyword };
   return parsed
-    ? { slot, parking: { extra: { code: { equals: parsed.lot } } } }
+    ? { slot, parking: { parkingName: { equals: parsed.lot } } }
     : { slot };
 }
 
@@ -184,7 +207,7 @@ function filterWhere(
         ? {
             details: {
               some: {
-                slot: { parking: { extra: { code: { equals: query.lot } } } },
+                slot: { parking: { parkingName: { equals: query.lot } } },
               },
             },
           }
@@ -213,6 +236,13 @@ function scopeWhere(
       details: { some: { usageDate: { gte: toDbDate(today) } } },
     };
   }
+  if (scope === 'ENDED') {
+    return {
+      bookingStatus: BOOKING_ACTIVE,
+      details: { none: { usageDate: { gte: toDbDate(today) } } },
+    };
+  }
+  if (scope === 'CANCELLED') return { bookingStatus: BOOKING_CANCELLED };
   return {};
 }
 
@@ -238,11 +268,25 @@ function notFound(): ApiException {
   );
 }
 
+// รายการรวม: ลูกค้าถูกกรองเป็นของตนเองอยู่แล้ว พนักงานต้องมีสิทธิ์ดูรายการจอง
+function assertCanList(user: AuthUser, ...also: Permission[]): void {
+  if (user.type !== 'EMPLOYEE') return;
+  if (!hasPermission(user, 'BOOKING_VIEW', ...also)) throw denied();
+}
+
 function denied(): ApiException {
   return new ApiException(
     HttpStatus.FORBIDDEN,
     'PERMISSION_DENIED',
     'You do not have permission for this action',
+  );
+}
+
+function otherVehicleParked(): ApiException {
+  return new ApiException(
+    HttpStatus.CONFLICT,
+    'BOOKING_SLOT_OTHER_VEHICLE',
+    'Another vehicle is parked in a slot; its current and next rounds cannot be booked',
   );
 }
 
@@ -263,6 +307,7 @@ export class BookingService {
     private readonly settings: SettingsService,
     private readonly rounds: RoundsService,
     private readonly layout: LayoutService,
+    private readonly auth: AuthService,
   ) {}
 
   // ตารางรอบของวันบริการที่ขอ (ไม่ส่ง = วันนี้) — ตารางรอบเปลี่ยนได้แบบมีผลตั้งแต่วันที่ หน้าจองจึงถามรายวัน
@@ -298,7 +343,11 @@ export class BookingService {
     installments: Installment[];
     schedule: RoundSchedule;
     catalog: Catalog;
+    // ยังไม่ชำระ: ถือช่องไว้ถึงเวลานี้
+    heldUntil: Date;
   }> {
+    const { qrTtlMinutes } = await this.settings.current();
+    const heldUntil = holdUntil(now, qrTtlMinutes);
     const catalog = await this.layout.catalog();
     const scheduleFor: ScheduleResolver = (date) => catalog.scheduleFor(date);
     const ruleErrors = validateBookingRequest(
@@ -333,7 +382,7 @@ export class BookingService {
       roundCount: request.roundCount,
       pricePerSlotRound: price,
       plan: request.plan,
-      now,
+      payNowUntil: heldUntil,
     });
     return {
       type,
@@ -342,6 +391,7 @@ export class BookingService {
       installments,
       schedule: scheduleFor(request.startDate),
       catalog,
+      heldUntil,
     };
   }
 
@@ -374,7 +424,7 @@ export class BookingService {
     const onBehalf = dto.customerId !== undefined;
     const customerId = await this.resolveCustomerId(user, dto.customerId);
     await this.assertNoUnpaidFine(customerId);
-    const { type, price, dates, installments, schedule, catalog } =
+    const { type, price, dates, installments, schedule, catalog, heldUntil } =
       await this.plan(
         {
           startDate: dto.startDate,
@@ -391,6 +441,7 @@ export class BookingService {
       this.prisma,
       dto.slotIds,
       onBehalf,
+      dates,
     );
     // ยอดคำนวณที่ server เสมอ ค่าจาก client ใช้แค่ตรวจว่าตรงกับที่ผู้ใช้เห็น (ราคาอาจเปลี่ยนระหว่างดูหน้าทวน)
     const total = sumAmounts(installments);
@@ -408,8 +459,6 @@ export class BookingService {
 
     const dailyAmount = dto.slotIds.length * dto.roundCount * price;
     const payNow = installments.find((item) => item.dueAt === null);
-    const { qrTtlMinutes } = await this.settings.current();
-    const expiresAt = new Date(now.getTime() + qrTtlMinutes * MS_PER_MINUTE);
     const dueByDate = new Map(
       installments.flatMap((item) =>
         item.coversDates.map((date) => [date, item.dueAt] as const),
@@ -434,10 +483,19 @@ export class BookingService {
       // ล็อกแถวช่องที่จองไว้จนจบ transaction (เรียงตามรหัส กัน deadlock) — คำขอที่จองช่องเดียวกันต้องรอคิว
       // แล้วจึงตรวจซ้อน: การจองที่ยกเลิกยังเก็บ BookingDetail ไว้ จึงใช้ unique ของฐานข้อมูลไม่ได้
       for (const slotId of [...dto.slotIds].sort((a, b) => a - b)) {
-        await tx.$queryRaw`SELECT ParkingSlotID FROM ParkingSlot WITH (UPDLOCK, ROWLOCK) WHERE ParkingSlotID = ${slotId}`;
+        await lockSlot(tx, slotId);
       }
       // ตรวจซ้ำหลังล็อก: แอดมินอาจปิด/ลบช่องหรือปิดลานระหว่างที่ตรวจรอบแรก (ก่อนล็อก) กับตอนบันทึก
-      await this.assertSlotsBookable(tx, dto.slotIds, onBehalf);
+      await this.assertSlotsBookable(tx, dto.slotIds, onBehalf, dates);
+      // ตรวจหลังล็อกเท่านั้น: ผู้ตรวจบันทึก "มีรถอื่นจอด" ล็อกแถวช่องเดียวกัน
+      const blocked = await blockedByOtherVehicle(
+        tx,
+        requestWindows(dto, schedule),
+        now,
+        (date) => catalog.scheduleFor(date),
+        dto.slotIds,
+      );
+      if (blocked.size > 0) throw otherVehicleParked();
       const sorted = keys.map((key) => key.serviceDate).sort();
       const wanted = new Set(
         keys.map((key) => `${key.serviceDate}:${key.roundIndex}`),
@@ -482,9 +540,10 @@ export class BookingService {
         tx,
         {
           purpose: 'BOOKING',
-          bookingNo,
+          transId: bookingNo,
           amount: payNow?.amount ?? 0,
-          expiresAt,
+          expiresAt: qrExpiresAt(now, heldUntil),
+          actor: user.id,
         },
         now,
       );
@@ -492,9 +551,9 @@ export class BookingService {
         bookingNo,
         dates,
         dailyAmount,
-        dueAt: (date) => dueByDate.get(date) ?? expiresAt,
+        dueAt: (date) => dueByDate.get(date) ?? heldUntil,
         payNowDates: payNow?.coversDates ?? [],
-        paymentId: payment.id,
+        paymentTransNo: payment.transactionNo,
         actor: user.id,
       });
       return bookingNo;
@@ -513,7 +572,7 @@ export class BookingService {
   }
 
   // PaymentSchedule: 1 งวดต่อ 1 วันบริการ อ้าง BookingDetail แถวแรกของวันนั้น
-  // วันที่ชำระทันที: กำหนดชำระคือเวลาที่ QR หมดอายุ และผูกกับ QR แรก
+  // วันที่ชำระทันที: กำหนดชำระคือเวลาที่หมดการถือช่อง และผูกกับ QR แรก
   async createSchedules(
     tx: Prisma.TransactionClient,
     input: {
@@ -522,7 +581,7 @@ export class BookingService {
       dailyAmount: number;
       dueAt: (date: string) => Date;
       payNowDates: string[];
-      paymentId: number | null;
+      paymentTransNo: string | null;
       actor: string;
       paid?: Date;
     },
@@ -551,11 +610,13 @@ export class BookingService {
           createdBy: input.actor,
         },
       });
-      if (input.paymentId !== null && input.payNowDates.includes(date)) {
-        await tx.paymentScheduleItem.create({
+      if (input.paymentTransNo !== null && input.payNowDates.includes(date)) {
+        await tx.paymentTransactionDetail.create({
           data: {
-            paymentId: input.paymentId,
+            transactionNo: input.paymentTransNo,
             payScheduleId: schedule.payScheduleId,
+            amount: input.dailyAmount,
+            createdBy: input.actor,
           },
         });
       }
@@ -590,13 +651,19 @@ export class BookingService {
         'Customer not found or not registered',
       );
     }
+    // Workflow ข้อ 3: จองแทนต้องตรวจกับ CRM ทุกครั้ง แม้เลือกจากรายชื่อที่เคยใช้บริการ
+    // (ไม่พบ ยังไม่ลงทะเบียน หรือ CRM ไม่ตอบ = จองไม่ได้)
+    await this.auth.refreshCustomer(user.id, customer);
     return customer.cusId;
   }
 
   // Workflow ข้อ 3.1 และ 6: มีค่าปรับค้างชำระ ไม่อนุญาตให้ใช้สิทธิ์จอดจนกว่าจะชำระ
   private async assertNoUnpaidFine(customerId: string): Promise<void> {
     const unpaid = await this.prisma.fine.count({
-      where: { cusId: customerId, NOT: { payment: { status: 'PAID' } } },
+      where: {
+        ...BLOCKING_FINE,
+        booking: { bookingCusId: customerId },
+      },
     });
     if (unpaid > 0) {
       throw new ApiException(
@@ -608,14 +675,18 @@ export class BookingService {
   }
 
   // client: ตรวจก่อนเริ่ม (this.prisma) และตรวจซ้ำใน transaction หลังล็อกแถวช่อง (tx)
+  // dates = วันที่จอง: ช่องต้องอยู่ในผังทุกวัน (ผังที่ตั้งล่วงหน้าอาจเอาช่องออก)
   private async assertSlotsBookable(
     client: PrismaService | Prisma.TransactionClient,
     slotIds: number[],
     onBehalf: boolean,
+    dates: string[],
   ): Promise<SlotRow[]> {
-    const slots = await loadActiveSlots(client, {
-      parkingSlotId: { in: slotIds },
-    });
+    const slots = slotsOnDates(
+      await loadActiveSlots(client, { parkingSlotId: { in: slotIds } }),
+      await this.layout.layoutIndex(client),
+      dates,
+    );
     const viewer = onBehalf ? 'CUSTOMER_SERVICE' : 'CUSTOMER';
     const allBookable =
       slots.length === slotIds.length &&
@@ -641,15 +712,17 @@ export class BookingService {
     return slots;
   }
 
-  // ผู้ขอใช้บริการเห็นเฉพาะการจองของตนเอง พนักงานเห็นทั้งหมดและค้นหาได้
+  // ผู้ขอใช้บริการเห็นเฉพาะการจองของตนเอง พนักงานที่มีสิทธิ์ดูเห็นทั้งหมดและค้นหาได้
+  // (เมนูรายการรอชำระเห็นเฉพาะที่ยังต้องชำระ)
   async list(
     user: AuthUser,
     query: ListBookingsQueryDto,
     now: Date = new Date(),
   ): Promise<BookingView[]> {
     const scope = query.scope ?? 'ALL';
+    assertCanList(user, ...(scope === 'PENDING' ? PENDING_PERMISSIONS : []));
     const today = todayInBangkok(now);
-    const paged = scope === 'ALL';
+    const paged = scope !== 'PENDING' && scope !== 'ACTIVE';
     const bookings = await this.prisma.bookingHeader.findMany({
       where: {
         AND: [
@@ -668,15 +741,47 @@ export class BookingService {
     );
   }
 
-  // จำนวนการจองทั้งหมดที่ตรงตัวกรอง (ไม่ตัดหน้า) — หน้ารายการใช้นับ "ผ่านไปแล้ว" ให้ครบทั้งระบบ
+  // ส่งออกทุกรายการที่ตรงตัวกรอง (ไม่ใช่แค่หน้าที่โหลดแล้ว)
+  async export(
+    user: AuthUser,
+    query: BookingFilterQueryDto,
+    now: Date = new Date(),
+  ): Promise<BookingExport> {
+    const bookings = await this.prisma.bookingHeader.findMany({
+      where: filterWhere(user, query),
+      include: BOOKING_INCLUDE,
+      orderBy: { bookingNo: 'desc' },
+      take: EXPORT_LIMIT + 1,
+    });
+    const scheduleFor = await this.rounds.resolver();
+    const today = todayInBangkok(now);
+    const items = bookings
+      .slice(0, EXPORT_LIMIT)
+      .map((booking) => toBookingView(booking, now, today, scheduleFor));
+    await this.audit.record({
+      actor: user.id,
+      action: 'BOOKING_EXPORT',
+      entity: 'booking',
+      detail: { count: items.length },
+    });
+    return { items, truncated: bookings.length > EXPORT_LIMIT };
+  }
+
+  // จำนวนการจองทั้งหมดและที่ยกเลิก ที่ตรงตัวกรอง (ไม่ตัดหน้า)
+  // หน้ารายการใช้นับ "ที่ผ่านมา" "สิ้นสุดแล้ว" และ "ยกเลิก" ให้ครบทั้งระบบ
   async count(
     user: AuthUser,
     query: BookingFilterQueryDto,
-  ): Promise<{ total: number }> {
-    const total = await this.prisma.bookingHeader.count({
-      where: filterWhere(user, query),
-    });
-    return { total };
+  ): Promise<{ total: number; cancelled: number }> {
+    assertCanList(user);
+    const where = filterWhere(user, query);
+    const [total, cancelled] = await Promise.all([
+      this.prisma.bookingHeader.count({ where }),
+      this.prisma.bookingHeader.count({
+        where: { AND: [where, { bookingStatus: BOOKING_CANCELLED }] },
+      }),
+    ]);
+    return { total, cancelled };
   }
 
   async get(
@@ -684,7 +789,12 @@ export class BookingService {
     bookingNo: string,
     now: Date = new Date(),
   ): Promise<BookingView> {
-    const booking = await this.findAccessible(user, bookingNo);
+    const booking = await this.findAccessible(
+      user,
+      bookingNo,
+      'BOOKING_VIEW',
+      ...PENDING_PERMISSIONS,
+    );
     return toBookingView(
       booking,
       now,
@@ -696,16 +806,19 @@ export class BookingService {
   private async findAccessible(
     user: AuthUser,
     bookingNo: string,
+    ...anyOf: Permission[]
   ): Promise<BookingRecord> {
     const booking = await this.prisma.bookingHeader.findUnique({
       where: { bookingNo },
       include: BOOKING_INCLUDE,
     });
-    // ไม่ใช่เจ้าของ = ตอบเหมือนไม่มีรายการ ไม่บอกว่ามีอยู่จริง
+    // ไม่มีสิทธิ์ในรายการนี้ = ตอบเหมือนไม่มีรายการ ไม่บอกว่ามีอยู่จริง
     if (!booking) throw notFound();
-    if (user.type !== 'EMPLOYEE' && booking.bookingCusId !== user.id) {
-      throw notFound();
-    }
+    const owner = {
+      customerId: booking.bookingCusId,
+      createdBy: booking.createdBy,
+    };
+    if (!canAccessRecord(user, owner, ...anyOf)) throw notFound();
     return booking;
   }
 
@@ -788,7 +901,7 @@ export class BookingService {
     };
   }
 
-  // สร้างรายการชำระของวันที่ยังไม่จ่ายในการจองแบบวันต่อวัน
+  // ออก QR ของวันที่ยังไม่จ่าย: การจองแบบวันต่อวัน หรือขอ QR ใหม่ของการจองที่ยังไม่เคยชำระและยังถือช่องอยู่
   async payDays(
     user: AuthUser,
     bookingNo: string,
@@ -796,13 +909,12 @@ export class BookingService {
     now: Date = new Date(),
   ): Promise<BookingView> {
     // ตรวจสิทธิ์เข้าถึงการจองนี้ก่อน (ไม่ใช่ของตัวเอง = ไม่พบ)
-    await this.findAccessible(user, bookingNo);
+    await this.findAccessible(user, bookingNo, 'PAYMENT_PAY');
     const wanted = new Set(dto.dates);
-    const { qrTtlMinutes } = await this.settings.current();
     await this.prisma.$transaction(async (tx) => {
       // ล็อกใบจองนี้ไว้จนจบ transaction: กดชำระพร้อมกันหลายครั้ง (กดรัว / สองแท็บ / เน็ตช้าแล้วกดซ้ำ)
       // เข้ามาทีละคำขอ คำขอหลังเห็น QR ที่คำขอแรกเพิ่งออกแล้วใช้ QR นั้น — ไม่เกิด QR หลายอันของวันเดียวกันที่จ่ายได้ทุกอัน
-      await tx.$queryRaw`SELECT BookingNo FROM BookingHeader WITH (UPDLOCK, ROWLOCK) WHERE BookingNo = ${bookingNo}`;
+      await lockBooking(tx, bookingNo);
       const current = await tx.bookingHeader.findUniqueOrThrow({
         where: { bookingNo },
         select: {
@@ -812,18 +924,34 @@ export class BookingService {
           schedules: {
             include: {
               detail: { select: { usageDate: true } },
-              transactions: { select: { paymentId: true } },
+              paymentDetails: { select: { payment: true } },
             },
           },
-          transactions: { where: { status: 'PENDING' } },
         },
       });
+      // รวม QR ล่าสุดที่หมดอายุแล้วของการจองที่ยังไม่เคยชำระ (ยังผูกงวดไว้)
+      const unpaid = paymentsOf(current).filter(
+        (payment) => payment.status !== 'PAID',
+      );
+      const waiting = current.schedules
+        .filter((schedule) => schedule.paymentStatus === PAY_WAITING)
+        .map((schedule) => ({
+          date: scheduleDate(schedule),
+          dueAt: fromDueColumns(schedule.dueDate, schedule.dueTime),
+        }));
+      const dueAt = earliestDue(waiting.map((item) => item.dueAt));
       const schedules = current.schedules.filter(
         (schedule) =>
           schedule.paymentStatus === PAY_WAITING &&
           wanted.has(scheduleDate(schedule)),
       );
-      if (!isConfirmed(current) || schedules.length !== wanted.size) {
+      // เลยกำหนดแล้วไม่ออก QR: การจองกำลังจะถูกยกเลิก
+      if (
+        current.bookingStatus !== BOOKING_ACTIVE ||
+        schedules.length !== wanted.size ||
+        dueAt === null ||
+        dueAt <= now
+      ) {
         throw new ApiException(
           HttpStatus.UNPROCESSABLE_ENTITY,
           'BOOKING_DAYS_NOT_PAYABLE',
@@ -831,15 +959,26 @@ export class BookingService {
         );
       }
 
+      const firstDates = firstDueDates(waiting);
+      if (firstDates.some((date) => !wanted.has(date))) {
+        throw new ApiException(
+          HttpStatus.UNPROCESSABLE_ENTITY,
+          'BOOKING_FIRST_DUE_REQUIRED',
+          'The days that are due first must be paid first or together',
+          firstDates,
+        );
+      }
+
       // กดชำระวันเดิมซ้ำขณะ QR เดิมยังไม่หมดอายุ: ใช้ QR เดิม ไม่ออกใหม่ทุกครั้งที่กด
-      const reusable = current.transactions.find(
+      const reusable = unpaid.find(
         (payment) =>
+          payment.status === 'PENDING' &&
           payment.expiresAt > now &&
           sameDates(
             current.schedules
               .filter((schedule) =>
-                schedule.transactions.some(
-                  (item) => item.paymentId === payment.id,
+                schedule.paymentDetails.some(
+                  (item) => item.payment.id === payment.id,
                 ),
               )
               .map(scheduleDate),
@@ -849,15 +988,15 @@ export class BookingService {
       if (reusable) return;
 
       // QR เดิมที่ค้างอยู่ใช้ไม่ได้อีก เพื่อไม่ให้วันเดียวกันถูกชำระสองครั้ง
-      const staleIds = current.transactions.map((payment) => payment.id);
-      await tx.paymentScheduleItem.deleteMany({
+      const stale = unpaid.map((payment) => payment.transactionNo);
+      await tx.paymentTransactionDetail.deleteMany({
         where: {
-          paymentId: { in: staleIds },
+          transactionNo: { in: stale },
           schedule: { paymentStatus: PAY_WAITING },
         },
       });
       await tx.paymentTransaction.updateMany({
-        where: { id: { in: staleIds } },
+        where: { transactionNo: { in: stale } },
         data: { status: 'EXPIRED' },
       });
 
@@ -865,19 +1004,23 @@ export class BookingService {
         tx,
         {
           purpose: 'BOOKING',
-          bookingNo,
+          transId: bookingNo,
           amount: schedules.reduce(
             (total, schedule) => total + Number(schedule.amountDue),
             0,
           ),
-          expiresAt: new Date(now.getTime() + qrTtlMinutes * MS_PER_MINUTE),
+          expiresAt: qrExpiresAt(now, dueAt),
+          actor: user.id,
         },
         now,
       );
-      await tx.paymentScheduleItem.createMany({
+      await tx.paymentTransactionDetail.createMany({
         data: schedules.map((schedule) => ({
-          paymentId: payment.id,
+          transactionNo: payment.transactionNo,
           payScheduleId: schedule.payScheduleId,
+          amount: schedule.amountDue,
+          createdBy: user.id,
+          createdDate: now,
         })),
       });
     });

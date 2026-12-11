@@ -5,8 +5,18 @@ describe('session token', () => {
   const now = new Date('2026-10-09T03:00:00Z');
   const token = createSessionToken('E:IT001', secret, 8, now);
 
-  it('returns the subject while the token is valid', () => {
-    expect(verifySessionToken(token, secret, now)).toBe('E:IT001');
+  it('returns the session while the token is valid', () => {
+    expect(verifySessionToken(token, secret, now)).toMatchObject({
+      subject: 'E:IT001',
+      expiresAt: Date.parse('2026-10-09T11:00:00Z'),
+    });
+  });
+
+  it('gives every sign-in its own session, even for the same user', () => {
+    const other = createSessionToken('E:IT001', secret, 8, now);
+    expect(verifySessionToken(other, secret, now)?.id).not.toBe(
+      verifySessionToken(token, secret, now)?.id,
+    );
   });
 
   it('rejects a token after it expires', () => {

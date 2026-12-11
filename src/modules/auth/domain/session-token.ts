@@ -1,11 +1,12 @@
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto';
 
 // session token = "<payload แบบ base64url>.<ลายเซ็น HMAC-SHA256>"
-// payload มีแค่ผู้ใช้ (E:<EmpCode> หรือ C:<CusId>) กับเวลาหมดอายุ — สิทธิ์โหลดจากฐานข้อมูลทุก request จึงถอนสิทธิ์แล้วมีผลทันที
+// payload มีแค่รหัส session (ใช้ตอนออกจากระบบ) ผู้ใช้ (E:<EmpCode> หรือ C:<CusId>) และเวลาหมดอายุ — สิทธิ์โหลดจากฐานข้อมูลทุก request จึงถอนสิทธิ์แล้วมีผลทันที
 const SEPARATOR = '.';
 const MS_PER_HOUR = 60 * 60 * 1000;
+const ID_BYTES = 16;
 
-type Payload = { subject: string; expiresAt: number };
+export type Session = { id: string; subject: string; expiresAt: number };
 
 function sign(body: string, secret: string): string {
   return createHmac('sha256', secret).update(body).digest('base64url');
@@ -17,7 +18,8 @@ export function createSessionToken(
   ttlHours: number,
   now: Date,
 ): string {
-  const payload: Payload = {
+  const payload: Session = {
+    id: randomBytes(ID_BYTES).toString('hex'),
     subject,
     expiresAt: now.getTime() + ttlHours * MS_PER_HOUR,
   };
@@ -25,12 +27,12 @@ export function createSessionToken(
   return `${body}${SEPARATOR}${sign(body, secret)}`;
 }
 
-// คืนผู้ใช้ (subject) หรือ null เมื่อ token ถูกแก้ หมดอายุ หรือผิดรูปแบบ
+// คืน session หรือ null เมื่อ token ถูกแก้ หมดอายุ หรือผิดรูปแบบ
 export function verifySessionToken(
   token: string | undefined,
   secret: string,
   now: Date,
-): string | null {
+): Session | null {
   if (!token) return null;
   const [body, signature, ...rest] = token.split(SEPARATOR);
   if (!body || !signature || rest.length > 0) return null;
@@ -43,10 +45,12 @@ export function verifySessionToken(
   try {
     const payload = JSON.parse(
       Buffer.from(body, 'base64url').toString(),
-    ) as Partial<Payload>;
+    ) as Partial<Session>;
+    if (typeof payload.id !== 'string' || !payload.id) return null;
     if (typeof payload.subject !== 'string' || !payload.subject) return null;
     if (typeof payload.expiresAt !== 'number') return null;
-    return payload.expiresAt > now.getTime() ? payload.subject : null;
+    const { id, subject, expiresAt } = payload;
+    return expiresAt > now.getTime() ? { id, subject, expiresAt } : null;
   } catch {
     return null;
   }

@@ -11,22 +11,21 @@ import {
 } from './domain/settings.js';
 import type { UpdateSettingsDto } from './dto/update-settings.dto.js';
 
-// [ถาม ข้อ 6] ตัวคูณค่าปรับสมมุติ จนกว่าจะได้อัตราจริง
-const DEFAULT_FINE_MULTIPLIER = 2;
+// อัตราค่าปรับตั้งต้นเมื่อยังไม่มีแถวใน FineRate (เท่ากับที่ seed/migration ใส่ไว้)
+const DEFAULT_FINE_RATE = 200;
+// FineRate.FineCategory ของค่าปรับจอดเกินเวลา
+export const OVERTIME_FINE_CATEGORY = 'OVERTIME';
 
 // ค่าตัวเลขเก็บใน BookingPolicy (PolicyCode / PolicyValue / Unit) ตามแบบของ SA
 export const POLICY_OF: Record<
-  Exclude<SettingKey, 'transactionPrefix' | 'notifyBeforeMinutes'>,
+  Exclude<SettingKey, 'notifyBeforeMinutes' | 'fineRatePerRound'>,
   { code: string; unit: string }
 > = {
   qrTtlMinutes: { code: 'QR_TTL_MINUTE', unit: 'minute' },
   finePaymentDays: { code: 'FINE_PAYMENT_DAY', unit: 'day' },
-  fineMultiplier: { code: 'FINE_MULTIPLIER', unit: 'times' },
 };
 // เวลาแจ้งเตือนลูกค้าก่อนหมดเวลาจอด = NotificationSetting (PARKING_END_CUSTOMER).NotiBeforeMinute
 export const PARKING_END_CUSTOMER = 'PARKING_END_CUSTOMER';
-// [เรา] รหัสนำหน้าธุรกรรมเป็นข้อความ เก็บใน BookingPolicy ไม่ได้ จึงอยู่ใน SystemSetting
-const TRANSACTION_PREFIX = 'transactionPrefix';
 
 // ค่าตั้งต้นเมื่อยังไม่เคยบันทึก มาจาก env (ค่าเดิมก่อนมีหน้าตั้งค่า)
 function defaults(): Settings {
@@ -35,7 +34,7 @@ function defaults(): Settings {
     qrTtlMinutes: env.qrTtlMinutes,
     finePaymentDays: env.finePaymentDays,
     notifyBeforeMinutes: env.notifyBeforeMinutes,
-    fineMultiplier: DEFAULT_FINE_MULTIPLIER,
+    fineRatePerRound: DEFAULT_FINE_RATE,
   };
 }
 
@@ -50,7 +49,7 @@ export class SettingsService {
 
   // อ่านจากฐานข้อมูลทุกครั้ง (ไม่กี่แถว) เพื่อให้ค่าที่เปลี่ยนมีผลทันทีทุก instance
   async current(): Promise<Settings> {
-    const [policies, notification, prefix] = await Promise.all([
+    const [policies, notification, fineRate] = await Promise.all([
       this.prisma.bookingPolicy.findMany({
         where: {
           isActive: true,
@@ -65,8 +64,9 @@ export class SettingsService {
         },
         orderBy: [{ effectiveDate: 'desc' }, { notiId: 'desc' }],
       }),
-      this.prisma.systemSetting.findUnique({
-        where: { key: TRANSACTION_PREFIX },
+      this.prisma.fineRate.findFirst({
+        where: { fineCategory: OVERTIME_FINE_CATEGORY, isActive: true },
+        orderBy: { fineRateId: 'desc' },
       }),
     ]);
     const rows = [
@@ -84,7 +84,9 @@ export class SettingsService {
             },
           ]
         : []),
-      ...(prefix ? [{ key: TRANSACTION_PREFIX, value: prefix.value }] : []),
+      ...(fineRate?.fineAmount != null
+        ? [{ key: 'fineRatePerRound', value: String(fineRate.fineAmount) }]
+        : []),
     ];
     return mergeSettings(defaults(), rows);
   }
@@ -95,13 +97,7 @@ export class SettingsService {
     const now = new Date();
     await this.prisma.$transaction(async (tx) => {
       for (const key of changed) {
-        if (key === 'transactionPrefix') {
-          await tx.systemSetting.upsert({
-            where: { key },
-            create: { key, value: dto.transactionPrefix, updatedBy: user.id },
-            update: { value: dto.transactionPrefix, updatedBy: user.id },
-          });
-        } else if (key === 'notifyBeforeMinutes') {
+        if (key === 'notifyBeforeMinutes') {
           // ตั้งค่าใหม่ = แถวใหม่ที่มีผลตั้งแต่ตอนนี้ (เก็บประวัติแถวเดิมไว้)
           const current = await tx.notificationSetting.findFirst({
             where: { notiType: PARKING_END_CUSTOMER, isActive: true },
@@ -113,10 +109,23 @@ export class SettingsService {
               notiNameTh:
                 current?.notiNameTh ??
                 'แจ้งเตือนลูกค้าก่อนหมดเวลาใช้งานช่องจอด',
-              recipientType: current?.recipientType ?? 'CUSTOMER',
+              notiChannel: current?.notiChannel ?? 'WEB',
               notiBeforeMinute: dto.notifyBeforeMinutes,
               effectiveDate: now,
               createBy: user.id,
+            },
+          });
+        } else if (key === 'fineRatePerRound') {
+          // อัตราใหม่ = แถวใหม่ แถวเดิมปิด (ค่าปรับที่ออกไปแล้วยังอ้างอัตราเดิมผ่าน FineRateID)
+          await tx.fineRate.updateMany({
+            where: { fineCategory: OVERTIME_FINE_CATEGORY, isActive: true },
+            data: { isActive: false },
+          });
+          await tx.fineRate.create({
+            data: {
+              fineCategory: OVERTIME_FINE_CATEGORY,
+              fineAmount: dto.fineRatePerRound,
+              createdBy: user.id,
             },
           });
         } else {

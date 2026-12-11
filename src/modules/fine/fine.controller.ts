@@ -10,6 +10,7 @@ import {
   Query,
 } from '@nestjs/common';
 import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { LogFailure } from '../../common/error-log.interceptor.js';
 import { CurrentUser, RequirePermission } from '../auth/auth.decorators.js';
 import type { AuthUser } from '../auth/auth.types.js';
 import {
@@ -19,7 +20,12 @@ import {
   ListFinesQueryDto,
 } from './dto/create-fine.dto.js';
 import type { SlotsFine } from './domain/fine-amount.js';
-import { FineService, type FineCounts, type FineView } from './fine.service.js';
+import {
+  FineService,
+  type FineCounts,
+  type FineExport,
+  type FineView,
+} from './fine.service.js';
 import { PublishesSlots } from '../events/publishes-slots.js';
 
 @ApiTags('fine')
@@ -29,15 +35,22 @@ export class FineController {
 
   @Post('quote')
   @HttpCode(HttpStatus.OK)
-  @RequirePermission('SLOT_INSPECT')
+  @RequirePermission('FINE_CREATE')
   @ApiOperation({ summary: 'คำนวณค่าปรับจอดเกินเวลา ณ ตอนนี้ (ยังไม่บันทึก)' })
   quote(@Body() dto: FineTargetDto): Promise<SlotsFine> {
     return this.fineService.quote(dto);
   }
 
+  @LogFailure({
+    module: 'FINE',
+    functionName: 'CreateFine',
+    code: 'FINE_CREATE_FAILED',
+    message: 'ระบบบันทึกค่าปรับไม่สำเร็จ',
+    referenceType: 'BOOKING',
+  })
   @PublishesSlots()
   @Post()
-  @RequirePermission('SLOT_INSPECT')
+  @RequirePermission('FINE_CREATE')
   @ApiOperation({ summary: 'บันทึกค่าปรับและสร้างรายการรอชำระ' })
   create(
     @CurrentUser() user: AuthUser,
@@ -46,6 +59,13 @@ export class FineController {
     return this.fineService.create(user, dto);
   }
 
+  @LogFailure({
+    module: 'PAYMENT',
+    functionName: 'CreatePayment',
+    code: 'PAYMENT_FAILED',
+    message: 'ระบบสร้างรายการชำระเงินไม่สำเร็จ',
+    referenceType: 'FINE',
+  })
   @Post(':id/payment')
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
@@ -65,6 +85,17 @@ export class FineController {
     @Query() query: ListFinesQueryDto,
   ): Promise<FineView[]> {
     return this.fineService.list(user, query);
+  }
+
+  // ต้องอยู่ก่อน :id เช่นเดียวกับ count
+  @Get('export')
+  @RequirePermission('BOOKING_EXPORT')
+  @ApiOperation({ summary: 'ค่าปรับที่ตรงตัวกรองสำหรับส่งออก' })
+  export(
+    @CurrentUser() user: AuthUser,
+    @Query() query: FineFilterQueryDto,
+  ): Promise<FineExport> {
+    return this.fineService.export(user, query);
   }
 
   // ต้องอยู่ก่อน :id ไม่เช่นนั้น "count" จะถูกอ่านเป็น id

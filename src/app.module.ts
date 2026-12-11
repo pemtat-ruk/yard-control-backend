@@ -1,13 +1,15 @@
 import { Module } from '@nestjs/common';
-import { APP_GUARD } from '@nestjs/core';
-import { ThrottlerModule } from '@nestjs/throttler';
-import { AccountAwareThrottlerGuard } from './common/throttler.guard.js';
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
+import { ErrorLogInterceptor } from './common/error-log.interceptor.js';
+import { ACCOUNT_LIMIT } from './common/sign-in-limit.js';
 import { LoggerModule } from 'nestjs-pino';
 import { httpLoggerOptions } from './common/http-logger.js';
 import { env } from './config/env.js';
 import { AuditModule } from './modules/audit/audit.module.js';
 import { AuthModule } from './modules/auth/auth.module.js';
 import { BookingModule } from './modules/booking/booking.module.js';
+import { CustomersModule } from './modules/customers/customers.module.js';
 import { EventsModule } from './modules/events/events.module.js';
 import { InspectionModule } from './modules/inspection/inspection.module.js';
 import { FineModule } from './modules/fine/fine.module.js';
@@ -31,6 +33,7 @@ import { PrismaModule } from './prisma/prisma.module.js';
     // ตัวนับอยู่ในหน่วยความจำของ process — เมื่อรันหลาย instance ต้องย้ายไป storage กลาง
     ThrottlerModule.forRoot([
       { ttl: env.rateLimitWindowMs, limit: env.rateLimitMax },
+      ACCOUNT_LIMIT,
     ]),
     PrismaModule,
     AuditModule,
@@ -50,7 +53,11 @@ import { PrismaModule } from './prisma/prisma.module.js';
     ReportModule,
     JobsModule,
     UsersModule,
+    CustomersModule,
   ],
-  providers: [{ provide: APP_GUARD, useClass: AccountAwareThrottlerGuard }],
+  providers: [
+    { provide: APP_GUARD, useClass: ThrottlerGuard },
+    { provide: APP_INTERCEPTOR, useClass: ErrorLogInterceptor },
+  ],
 })
 export class AppModule {}

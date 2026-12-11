@@ -27,8 +27,6 @@ export const INSPECTION_RESULTS = [
   'WARNING',
   'STILL_PARKED',
 ] as const;
-// ผลที่แปลว่ารถของการจองนี้ออกไปแล้ว (การใช้ช่องของการจองจบ)
-export const VACATED_RESULTS = ['VACATED', 'VACATED_TAKEN'];
 const INSPECTION_NOTE_MAX_LENGTH = 300;
 const CODE_MAX_LENGTH = 20;
 // ช่องใหม่ต่อการบันทึกผังหนึ่งครั้ง (ลานจริงใหญ่สุด 112 ช่อง)
@@ -38,8 +36,6 @@ const REASON_MAX_LENGTH = 500;
 const BOOKING_NO_MAX_LENGTH = 14;
 // รหัสช่องจอด: ตัวอักษร ตัวเลข ขีด และ / (ลานจริงใช้แบบ "14/7" = บล็อก 14 ช่อง 7)
 const CODE_PATTERN = /^[A-Za-z0-9/-]+$/;
-// รหัสลานไม่มีขีด เพราะขีดเป็นตัวคั่นลานกับช่องในรหัสเต็ม ("P5-12" — ดู slot-label.ts)
-const LOT_CODE_PATTERN = /^[A-Za-z0-9/]+$/;
 
 // ตารางช่อง × รอบของวันเดียว
 export class DayBoardQueryDto {
@@ -88,13 +84,9 @@ export class AvailabilityQueryDto {
 const trimText = ({ value }: { value: unknown }) =>
   typeof value === 'string' ? value.trim() : value;
 
+// ชื่อลานใช้แทนรหัสลาน (SA ไม่มีรหัสลาน) จึงห้ามซ้ำ และห้ามมีตัวคั่นป้ายช่อง " · "
 export class CreateLotDto {
-  @ApiProperty({ example: 'P6' })
-  @Matches(LOT_CODE_PATTERN)
-  @MaxLength(CODE_MAX_LENGTH)
-  code: string;
-
-  @ApiProperty({ example: 'ลานจอด C' })
+  @ApiProperty({ example: 'อาคารจอด 6' })
   @Transform(trimText)
   @IsString()
   @IsNotEmpty()
@@ -133,6 +125,14 @@ export class UpdateLotLayoutDto {
   layout: Record<string, unknown> | null;
 
   @ApiPropertyOptional({
+    example: '2026-12-01',
+    description: 'วันเริ่มใช้ผังนี้ (ไม่ส่ง = วันนี้) — ตั้งล่วงหน้าได้',
+  })
+  @IsOptional()
+  @Matches(DATE_PATTERN)
+  effectiveFrom?: string;
+
+  @ApiPropertyOptional({
     example: ['69', '70'],
     description: 'ช่องใหม่ที่สร้างพร้อมบันทึกผัง',
   })
@@ -154,6 +154,14 @@ export class UpdateLotLayoutDto {
   @Matches(CODE_PATTERN, { each: true })
   @MaxLength(CODE_MAX_LENGTH, { each: true })
   deletedSlots?: string[];
+}
+
+// ผังของวันไหน (ไม่ส่ง = วันนี้) — ดู/แก้ผังที่ตั้งไว้ล่วงหน้า
+export class LayoutQueryDto {
+  @ApiPropertyOptional({ example: '2026-12-01' })
+  @IsOptional()
+  @Matches(DATE_PATTERN)
+  date?: string;
 }
 
 export class CreateSlotDto {

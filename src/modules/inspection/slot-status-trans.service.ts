@@ -4,6 +4,7 @@ import { loadPeople } from '../../common/people.js';
 import { fromDbDate, toDbDate } from '../../common/service-date.js';
 import { dbSlotLabel, SLOT_WITH_LOT } from '../yard/domain/slot-label.js';
 import { PrismaService } from '../../prisma/prisma.service.js';
+import { otherVehicleParked } from './other-vehicle.js';
 
 type Client = PrismaService | Prisma.TransactionClient;
 
@@ -22,6 +23,9 @@ export type SlotUse = {
   serviceDate: string;
 };
 
+// ผลตรวจที่แปลว่ารถของการจองนี้ออกไปแล้ว (OCCUPIED = ช่องมีรถคันอื่นจอดแทน)
+const VACATED_RESULTS: InspectionResult[] = ['AVAILABLE', 'OCCUPIED'];
+
 // ประวัติงานตรวจทีละหน้า
 const INSPECTION_PAGE_SIZE = 50;
 
@@ -32,7 +36,8 @@ export type InspectionView = {
   action: InspectionAction | null;
   remark: string | null;
   fineNo: string | null;
-  slot: string; // P4-12
+  fineId: number | null; // เปิดค่าปรับจากรายการได้
+  slot: string; // อาคารจอด 4 · 12
   bookingNo: string;
   serviceDate: string;
   customerName: string | null;
@@ -51,6 +56,13 @@ type Detail = {
 // สถานะช่องจอดตามการใช้งาน (ParkingSlotStatusTrans) + ประวัติ + งานตรวจหน้างาน (ParkingInspection)
 // ไม่เก็บช่องว่าง: แถวเกิดเมื่อเริ่มใช้ (OCCUPIED) เปลี่ยนเป็น OVERTIME เมื่อถึงเวลาแจ้งผู้ตรวจ (พร้อมสร้างงานตรวจ WAITING)
 // และเปลี่ยนเป็น AVAILABLE เมื่อผู้ตรวจยืนยันว่ารถออก — ทุกการเปลี่ยนเก็บประวัติหนึ่งแถว
+// สร้างงานตรวจไม่สำเร็จ (แยกจากเปลี่ยนสถานะช่องไม่สำเร็จ — SA บันทึก error คนละรหัส)
+export class InspectionCreateError extends Error {
+  constructor(cause: unknown) {
+    super('Could not create the parking inspection', { cause });
+  }
+}
+
 @Injectable()
 export class SlotStatusTransService {
   private statusIds: Map<string, bigint> | null = null;
@@ -164,19 +176,24 @@ export class SlotStatusTransService {
           null,
         );
       }
-      await tx.parkingInspection.create({
-        data: {
-          slotStatusTransId: trans.slotStatusTransId,
-          notificationDateTime: now,
-          createdBy: actor,
-        },
-      });
+      try {
+        await tx.parkingInspection.create({
+          data: {
+            slotStatusTransId: trans.slotStatusTransId,
+            notificationDateTime: now,
+            createdBy: actor,
+          },
+        });
+      } catch (cause) {
+        throw new InspectionCreateError(cause);
+      }
       return true;
     });
   }
 
   // ผู้ตรวจบันทึกผล: ปิดงานตรวจ (สร้างให้ก่อนถ้างานเบื้องหลังยังไม่ทันสร้าง) และปรับสถานะช่องตามผล
   // รถออกแล้ว → AVAILABLE; จอดเกินจริงแต่ยังไม่ปรับ → เก็บผลไว้ งานยังรอการดำเนินการ (WAITING)
+  // คืน id ของงานตรวจ (หน้าจอใช้เลิกทำ) — null เมื่อการจองไม่ได้ใช้ช่องนี้ในวันนั้น
   async recordResult(
     tx: Prisma.TransactionClient,
     use: SlotUse,
@@ -185,11 +202,11 @@ export class SlotStatusTransService {
     actor: string,
     now: Date,
     extra: { fineNo?: string; remark?: string } = {},
-  ): Promise<void> {
+  ): Promise<bigint | null> {
     const detail = (
       await this.lastDetails(tx, use.bookingNo, use.serviceDate, [use.slotId])
     ).get(use.slotId);
-    if (!detail) return;
+    if (!detail) return null;
     const [occupied, overtime, available] = await Promise.all([
       this.statusId('OCCUPIED'),
       this.statusId('OVERTIME'),
@@ -237,6 +254,78 @@ export class SlotStatusTransService {
         actor,
         extra.remark ?? null,
       );
+    return inspection.id;
+  }
+
+  // ผลที่บันทึกไว้แล้วว่ารถของการใช้ช่องครั้งนี้ออกไปแล้ว (null = ยังไม่มี)
+  async vacatedResult(
+    tx: Prisma.TransactionClient,
+    use: SlotUse,
+  ): Promise<{ id: bigint; result: InspectionResult } | null> {
+    const found = await tx.parkingInspection.findFirst({
+      where: {
+        inspectionResult: { in: VACATED_RESULTS },
+        trans: {
+          parkingSlotId: use.slotId,
+          detail: {
+            bookingNo: use.bookingNo,
+            usageDate: toDbDate(use.serviceDate),
+          },
+        },
+      },
+      select: { id: true, inspectionResult: true },
+    });
+    return (
+      found && {
+        id: found.id,
+        result: found.inspectionResult as InspectionResult,
+      }
+    );
+  }
+
+  // รถคันอื่นออกจากช่องแล้ว: สถานะช่องเป็น AVAILABLE (+ ประวัติ) ผลตรวจคงเดิม
+  // คืนจำนวนรายการที่เปลี่ยน (0 = มีคนบันทึกไปแล้ว)
+  async clearOtherVehicle(
+    tx: Prisma.TransactionClient,
+    slotId: number,
+    actor: string,
+    now: Date,
+  ): Promise<number> {
+    const rows = await tx.parkingInspection.findMany({
+      where: otherVehicleParked([slotId]),
+      select: { trans: true },
+    });
+    const available = await this.statusId('AVAILABLE');
+    for (const { trans } of rows)
+      await this.changeStatus(tx, trans, available, now, actor, null);
+    return rows.length;
+  }
+
+  // การใช้ช่องที่ผู้ตรวจยืนยันว่ารถออกแล้ว (ผลตรวจ AVAILABLE หรือ OCCUPIED = มีรถคันอื่นจอดแทน)
+  // ตั้งแต่วันบริการ since — ผังสดใช้ซ่อนช่องเหล่านี้จากรายการหมดเวลา
+  async vacatedSince(
+    since: Date,
+    client: Client = this.prisma,
+  ): Promise<SlotUse[]> {
+    const rows = await client.parkingInspection.findMany({
+      where: {
+        inspectionResult: { in: VACATED_RESULTS },
+        trans: { detail: { usageDate: { gte: since } } },
+      },
+      select: {
+        trans: {
+          select: {
+            parkingSlotId: true,
+            detail: { select: { bookingNo: true, usageDate: true } },
+          },
+        },
+      },
+    });
+    return rows.map(({ trans }) => ({
+      bookingNo: trans.detail.bookingNo,
+      slotId: Number(trans.parkingSlotId),
+      serviceDate: fromDbDate(trans.detail.usageDate),
+    }));
   }
 
   // ประวัติงานตรวจหน้างาน ใหม่สุดก่อน ทีละหน้า (before = id ของรายการสุดท้ายที่มี)
@@ -255,6 +344,7 @@ export class SlotStatusTransService {
       orderBy: { id: 'desc' },
       take: INSPECTION_PAGE_SIZE,
       include: {
+        fine: { select: { id: true } },
         trans: {
           select: {
             slot: { select: SLOT_WITH_LOT },
@@ -286,6 +376,7 @@ export class SlotStatusTransService {
         action: row.inspectionAction as InspectionAction | null,
         remark: row.remark,
         fineNo: row.fineNo,
+        fineId: row.fine ? Number(row.fine.id) : null,
         slot: dbSlotLabel(row.trans.slot),
         bookingNo: row.trans.detail.bookingNo,
         serviceDate: fromDbDate(row.trans.detail.usageDate),
@@ -302,32 +393,49 @@ export class SlotStatusTransService {
     });
   }
 
-  // เลิกทำ "รถออกแล้ว": งานตรวจกลับเป็นรอตรวจ สถานะช่องกลับเป็น OVERTIME
+  // เลิกทำผลตรวจ (รถออก / แจ้งเตือน): สถานะช่องกลับเป็น OVERTIME
+  // งานตรวจกลับเป็นรอตรวจ — ยกเว้นช่องที่ออกค่าปรับไปแล้ว กลับเป็น "ปรับแล้ว" ตามเดิม
   async reopen(
     tx: Prisma.TransactionClient,
-    use: SlotUse,
+    inspection: {
+      id: bigint;
+      slotStatusTransId: bigint;
+      fineNo: string | null;
+    },
     actor: string,
     now: Date,
   ): Promise<void> {
-    const detail = (
-      await this.lastDetails(tx, use.bookingNo, use.serviceDate, [use.slotId])
-    ).get(use.slotId);
-    if (!detail) return;
-    const trans = await tx.parkingSlotStatusTrans.findUnique({
-      where: { bookingDetailId: detail.bookingDetailId },
+    const trans = await tx.parkingSlotStatusTrans.findUniqueOrThrow({
+      where: { slotStatusTransId: inspection.slotStatusTransId },
     });
-    if (!trans) return;
-    await tx.parkingInspection.updateMany({
-      where: { slotStatusTransId: trans.slotStatusTransId },
-      data: {
-        inspectionResult: null,
-        inspectionAction: null,
-        inspectedDateTime: null,
-        remark: null,
-        inspectionStatus: 'WAITING',
-        updateBy: actor,
-        updateDate: now,
-      },
+    // ปรับแล้ว: ผู้ตรวจและเวลาตรวจกลับเป็นของตอนออกค่าปรับ (ไม่ใช่ของผลที่เพิ่งเลิกทำ)
+    const fine = inspection.fineNo
+      ? await tx.fine.findUnique({
+          where: { fineNo: inspection.fineNo },
+          select: { createdBy: true, createdDate: true },
+        })
+      : null;
+    await tx.parkingInspection.update({
+      where: { id: inspection.id },
+      data: fine
+        ? {
+            inspectionResult: 'OVERTIME',
+            inspectionAction: 'FINE',
+            inspectionStatus: 'COMPLETED',
+            inspectedDateTime: fine.createdDate,
+            remark: null,
+            updateBy: fine.createdBy,
+            updateDate: now,
+          }
+        : {
+            inspectionResult: null,
+            inspectionAction: null,
+            inspectionStatus: 'WAITING',
+            inspectedDateTime: null,
+            remark: null,
+            updateBy: actor,
+            updateDate: now,
+          },
     });
     const overtime = await this.statusId('OVERTIME');
     if (trans.slotStatusId !== overtime)

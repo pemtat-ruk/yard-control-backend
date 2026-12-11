@@ -1,5 +1,6 @@
 import type { PrismaService } from '../../prisma/prisma.service.js';
 import type { AuditService } from '../audit/audit.service.js';
+import type { AuthService } from '../auth/auth.service.js';
 import type { LayoutService } from '../layout/layout.service.js';
 import type { PaymentService } from '../payment/payment.service.js';
 import type { SettingsService } from '../settings/settings.service.js';
@@ -18,14 +19,18 @@ const layout = {
     }),
 };
 
-function serviceWith(prisma: object): BookingService {
+// ถือช่อง 15 นาที
+const settings = { current: () => Promise.resolve({ qrTtlMinutes: 15 }) };
+
+function serviceWith(prisma: object, auth: object = {}): BookingService {
   return new BookingService(
     prisma as PrismaService,
     {} as PaymentService,
     {} as AuditService,
-    {} as SettingsService,
+    settings as unknown as SettingsService,
     rounds as unknown as RoundsService,
     layout as unknown as LayoutService,
+    auth as AuthService,
   );
 }
 
@@ -54,6 +59,40 @@ describe('BookingService.create', () => {
       }),
     ).rejects.toMatchObject({ code: 'BOOKING_UNPAID_FINE' });
   });
+
+  // Workflow ข้อ 3: เลือกลูกค้าที่มีในระบบแล้ว ก็ต้องตรวจกับ CRM ใหม่
+  it('checks CRM again before booking for a customer already in YCS', async () => {
+    const customer = { cusId: 'C00007', isActive: true };
+    const refreshCustomer = vi.fn(() =>
+      Promise.reject(new Error('not in CRM')),
+    );
+    const countFines = vi.fn(() => Promise.resolve(0));
+    const service = serviceWith(
+      {
+        cRMCustomer: { findUnique: () => Promise.resolve(customer) },
+        fine: { count: countFines },
+      },
+      { refreshCustomer },
+    );
+    const staff = {
+      id: 'CS001',
+      type: 'EMPLOYEE',
+      permissions: ['BOOKING_CREATE_ON_BEHALF'],
+    } as AuthUser;
+    await expect(
+      service.create(staff, {
+        startDate: '2026-09-01',
+        endDate: '2026-09-01',
+        startRound: 0,
+        roundCount: 1,
+        plan: 'FULL',
+        slotIds: [1],
+        customerId: 'C00007',
+      }),
+    ).rejects.toThrow('not in CRM');
+    expect(refreshCustomer).toHaveBeenCalledWith('CS001', customer);
+    expect(countFines).not.toHaveBeenCalled();
+  });
 });
 
 describe('BookingService.quote', () => {
@@ -81,6 +120,19 @@ describe('BookingService.quote', () => {
     expect(quote.totalAmount).toBe(15000);
     expect(quote.payNowAmount).toBe(500);
     expect(quote.installments[1].dueAt).toBe('2026-08-31T17:00:00.000Z');
+  });
+
+  // 23:50 + ถือช่อง 15 นาที = 00:05: วันแรกครบกำหนด 00:00 จึงต้องชำระพร้อมกัน ไม่งั้นชำระทันแล้วใบก็ถูกยกเลิก
+  it('charges a day that falls due while the slots are held', async () => {
+    const quote = await service.quote(
+      { ...request, plan: 'DAILY' },
+      new Date('2026-08-31T16:50:00Z'),
+    );
+    expect(quote.payNowAmount).toBe(1000);
+    expect(quote.installments[0].coversDates).toEqual([
+      '2026-09-01',
+      '2026-09-30',
+    ]);
   });
 
   it('rejects a request that breaks booking rules, listing each rule', async () => {

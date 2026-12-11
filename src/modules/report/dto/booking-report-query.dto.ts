@@ -13,7 +13,8 @@ const SOURCES = ['SELF', 'CUSTOMER_SERVICE', 'IMPORT'] as const;
 const STATES = ['PAID', 'PENDING', 'CANCELLED'] as const;
 const KEYWORD_MAX_LENGTH = 100;
 const CUSTOMER_TYPES = ['BUYER', 'GREEN_SHIRT', 'EMPLOYEE'] as const;
-const LOT_CODE_MAX_LENGTH = 20;
+// ชื่อลาน (Parking.ParkingName nvarchar(500))
+const LOT_NAME_MAX_LENGTH = 500;
 
 // Screen Design ข้อ 8.1: รายการจองในช่วงวันเวลาที่ทำรายการ กรองตามรูปแบบการจอง การชำระ ช่องทาง และสถานะ
 export class BookingReportQueryDto {
@@ -52,10 +53,10 @@ export class BookingReportQueryDto {
   q?: string;
 
   // Screen Design แดชบอร์ด: กรองตามลานจอดและประเภทผู้ใช้
-  @ApiPropertyOptional({ description: 'รหัสลานจอด เช่น A' })
+  @ApiPropertyOptional({ description: 'ชื่อลานจอด เช่น อาคารจอด 5' })
   @IsOptional()
   @IsString()
-  @MaxLength(LOT_CODE_MAX_LENGTH)
+  @MaxLength(LOT_NAME_MAX_LENGTH)
   lot?: string;
 
   @ApiPropertyOptional({ enum: CUSTOMER_TYPES })
