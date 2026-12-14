@@ -6,7 +6,7 @@ export type CrmLookup = {
   phone: string;
   laborCardNo?: string;
 };
-// registered = Status 1 ใน CRM (ลงทะเบียนแล้ว); พบแต่ Status 0 = มีข้อมูลแต่ยังไม่ได้ลงทะเบียน
+// registered = ใช้ระบบได้: ผู้ซื้อต้องลงทะเบียน LINE OA แล้ว (Status 1); แรงงานใช้ได้ถ้าไม่ใช่ Status 0 (ดู isUsable)
 export type CrmCustomer = {
   crmId: string;
   fullName: string;

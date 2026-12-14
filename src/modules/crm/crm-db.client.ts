@@ -89,10 +89,19 @@ function groupByKey(entries: (readonly [string, CrmRow])[]) {
   return groups;
 }
 
-// คนเดียวมีได้หลายแถว: เอาแถวที่ลงทะเบียนแล้วก่อน แล้วเรียงตามรหัส CRM
+// Status ใน view มาจากการลงทะเบียนผ่าน LINE OA ของตลาด (1 = ลงทะเบียน, 0 = ยังไม่ลงทะเบียน, ว่าง = ไม่เคยผูก LINE)
+// ผู้ซื้อทุกคนมาจาก LINE OA จึงต้องเป็น 1; แรงงานยืนยันตัวด้วยเลขบัตร + เบอร์ที่ตรงกันในแถวเดียว
+// ไม่ต้องผูก LINE (มีแค่ ~500 จาก ~7,300 คนที่ผูก) — กันไว้เฉพาะแถวที่เป็น 0
+const UNREGISTERED = '0';
+export function isUsable(status: string | null | undefined, labor: boolean): boolean {
+  const value = textOf(status);
+  return labor ? value !== UNREGISTERED : value === REGISTERED;
+}
+
+// คนเดียวมีได้หลายแถว: เอาแถวที่ใช้ได้ก่อน แล้วเรียงตามรหัส CRM
 // (ต้องได้แถวเดิมทุกครั้ง ไม่งั้นชื่อในแบบฟอร์มกับตอนตรวจนำเข้าอาจมาจากคนละแถว)
-function pickCustomer(rows: CrmRow[]): CrmCustomer | null {
-  const isRegistered = (row: CrmRow) => textOf(row.status) === REGISTERED;
+function pickCustomer(rows: CrmRow[], labor: boolean): CrmCustomer | null {
+  const isRegistered = (row: CrmRow) => isUsable(row.status, labor);
   const [row] = [...rows].sort(
     (a, b) =>
       Number(isRegistered(b)) - Number(isRegistered(a)) ||
@@ -170,6 +179,7 @@ export class DbCrmClient extends CrmClient implements OnModuleDestroy {
             ? laborKey(item.laborCardNo, item.phone)
             : buyerKey(item.phone),
         ) ?? [],
+        item.userType === 'GREEN_SHIRT',
       ),
     );
   }
@@ -187,6 +197,7 @@ export class DbCrmClient extends CrmClient implements OnModuleDestroy {
     // LINE เดียวมีได้หลายแถว: ใช้แถวเดียวกับที่ pickCustomer เลือก (ลงทะเบียนแล้วก่อน) และต้องมีเบอร์
     const customer = pickCustomer(
       rows.filter((row) => textOf(row.phone) !== ''),
+      false,
     );
     const row = rows.find((item) => item.crmId === customer?.crmId);
     if (!customer || !row) return null;
@@ -219,7 +230,9 @@ export class DbCrmClient extends CrmClient implements OnModuleDestroy {
     const isLabor = userType === 'GREEN_SHIRT';
     try {
       const rows = await this.queryAll(
-        `${isLabor ? LABOR_SELECT : BUYER_SELECT} AND Status = '${REGISTERED}'`,
+        isLabor
+          ? `${LABOR_SELECT} AND (Status IS NULL OR LTRIM(RTRIM(Status)) <> '${UNREGISTERED}')`
+          : `${BUYER_SELECT} AND Status = '${REGISTERED}'`,
       );
       const people = groupByKey(
         rows
@@ -233,7 +246,7 @@ export class DbCrmClient extends CrmClient implements OnModuleDestroy {
           ),
       );
       const customers = [...people.values()].flatMap((rows) => {
-        const picked = pickCustomer(rows);
+        const picked = pickCustomer(rows, isLabor);
         if (!picked) return [];
         return [
           {
